@@ -78,21 +78,37 @@ pub fn ensure_article_webview(app: &tauri::AppHandle, use_proxy: bool) -> Result
     Ok(())
 }
 
-/// 隐藏网页浮框（登录/评论弹窗、订阅墙浮层、悬浮工具条等）的注入脚本。
-/// 标记 position: fixed / sticky 的浮框，排除细长顶栏/底栏导航、窄侧栏、多链接导航栏与含正文的整页容器；
+/// 隐藏网页浮框（登录/评论弹窗、悬浮工具条等）的注入脚本。
+/// 标记 position: fixed / sticky 的小型浮框，排除细长顶栏/底栏导航、窄侧栏、多链接导航栏、
+/// 含正文的整页容器，以及订阅墙/需用户处理的提示弹层（保留提示，避免误以为页面故障）；
 /// 用户可在文章顶部按钮关闭并刷新。
 const HIDE_FLOATS_JS: &str = r##"(function(){
   if (window.__rwHideFloat) return;
   window.__rwHideFloat = true;
   var STYLE_ID = 'rw-hide-float-style';
   var MARK = 'data-rw-hide-float';
+  var KEEP = 'data-rw-keep-float';
   function ensureStyle() {
     if (document.getElementById(STYLE_ID)) return;
     var s = document.createElement('style');
     s.id = STYLE_ID;
-    s.textContent = '[' + MARK + '="1"]{display:none!important;}' +
-      'html[data-rw-unlock],body[data-rw-unlock]{overflow-x:auto!important;overflow-y:auto!important;position:static!important;pointer-events:auto!important;height:auto!important;max-height:none!important;}';
+    s.textContent = '[' + MARK + '="1"]{display:none!important;}';
     (document.head || document.documentElement).appendChild(s);
+  }
+  function isAdLike(el) {
+    var s = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+    return /basead|adplaceholder|leaderboardad|fullwidthad|(^|[^a-z])(ad|ads|advert|advertisement|sponsor)([^a-z]|$)/.test(s);
+  }
+  function isNavLike(el) {
+    var s = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+    if (/(^|[^a-z])(nav|navbar|navigation|menu|menubar|tabbar|tabs|footer|header|breadcrumb)([^a-z]|$)/.test(s)) return true;
+    try {
+      if (el.tagName === 'NAV' || el.tagName === 'HEADER' || el.tagName === 'FOOTER') return true;
+      if (el.querySelector('nav')) return true;
+      if (el.querySelectorAll('a[href]').length >= 3) return true;
+      if (el.querySelector('[role="navigation"],[role="menu"],[role="menubar"],[role="tablist"]')) return true;
+    } catch (e) {}
+    return false;
   }
   function scan() {
     ensureStyle();
@@ -101,14 +117,10 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
     var all = root.querySelectorAll('*');
     var vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
     var vh = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0);
-    var hiddenBig = false;
     for (var i = 0; i < all.length; i++) {
       var el = all[i];
-      if (el.hasAttribute(MARK)) {
-        var rr = el.getBoundingClientRect();
-        if (rr.width >= vw * 0.5 && rr.height >= vh * 0.5) hiddenBig = true;
-        continue;
-      }
+      if (el.hasAttribute(MARK)) continue;
+      if (el.closest('[' + KEEP + ']')) continue;
       var tag = el.tagName;
       if (tag === 'HTML' || tag === 'BODY' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'HEAD') continue;
       if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE') continue;
@@ -122,51 +134,27 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
       var r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) continue;
       if (vw > 0 && vh > 0) {
-        // 细长的顶栏/底栏导航（不含大面积浮框）
-        if (r.width >= vw * 0.5 && r.height <= Math.max(96, vh * 0.18)) continue;
+        // 细长的顶栏/底栏导航（仅导航类，不误伤底部评论/操作浮条）
+        if (r.width >= vw * 0.5 && r.height <= Math.max(96, vh * 0.18) && isNavLike(el)) continue;
         // 窄而满高的侧栏导航
-        if (r.width <= Math.max(180, vw * 0.2) && r.height >= vh * 0.65) continue;
-        // 含多个链接且不高的固定条视为导航栏
-        try {
-          if (el.querySelectorAll('a[href]').length >= 4 && r.height <= vh * 0.3) continue;
-        } catch (e) {}
+        if (r.width <= Math.max(180, vw * 0.2) && r.height >= vh * 0.65 && isNavLike(el)) continue;
         // sticky 的小元素通常是吸顶标题/表头，不是浮框
         if (pos === 'sticky' && r.height < vh * 0.25) continue;
-        // 满屏容器若包含正文主体则不隐藏
-        if (r.width >= vw * 0.9 && r.height >= vh * 0.9) {
+        // 大面积弹层（订阅墙/付费提示/需用户确认的模态框）保留，让用户能看到提示原因；
+        // 空的全屏遮罩（无文字且无 iframe）继续隐藏，避免只剩透明层挡住页面。
+        var isLarge = (r.width >= vw * 0.35 && r.height >= vh * 0.3) || (r.width * r.height >= vw * vh * 0.25);
+        if (isLarge && !isAdLike(el)) {
           var txt = '';
           try { txt = (el.innerText || '').trim(); } catch (e) {}
-          if (el.querySelector('article,main') || txt.length > 400) continue;
+          var hasFrame = false;
+          try { hasFrame = !!el.querySelector('iframe'); } catch (e) {}
+          if (el.querySelector('article,main') || txt.length > 30 || hasFrame) {
+            el.setAttribute(KEEP, '1');
+            continue;
+          }
         }
       }
       el.setAttribute(MARK, '1');
-      if (r.width >= vw * 0.5 && r.height >= vh * 0.5) {
-        hiddenBig = true;
-        window.__rwHideFloatBig = true;
-      }
-    }
-    // 隐藏了整屏/大面积遮罩后，解除页面弹层常见的滚动锁与 pointer-events 禁用。
-    // 用内联 !important 覆盖页面样式（部分站点在弹层打开后给 html/body 加 class 锁滚动，
-    // 仅靠同优先级样式表规则可能被页面自身 !important 规则压过）。
-    if (hiddenBig) window.__rwHideFloatBig = true;
-    if (hiddenBig || window.__rwHideFloatBig) {
-      var unlockProps = [
-        ['overflow-x', 'auto'],
-        ['overflow-y', 'auto'],
-        ['position', 'static'],
-        ['pointer-events', 'auto'],
-        ['height', 'auto'],
-        ['max-height', 'none']
-      ];
-      var unlockEl = function (node) {
-        if (!node) return;
-        for (var u = 0; u < unlockProps.length; u++) {
-          try { node.style.setProperty(unlockProps[u][0], unlockProps[u][1], 'important'); } catch (e) {}
-        }
-        node.setAttribute('data-rw-unlock', '1');
-      };
-      unlockEl(document.documentElement);
-      unlockEl(document.body);
     }
   }
   var timer = null;

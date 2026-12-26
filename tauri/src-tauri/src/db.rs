@@ -42,6 +42,7 @@ pub struct Article {
     pub title: String,
     pub summary: String,
     pub content: String,
+    pub extracted_content: String,
     pub author: String,
     pub url: String,
     pub published_at: String,
@@ -130,6 +131,7 @@ impl Db {
                 title TEXT DEFAULT '',
                 summary TEXT DEFAULT '',
                 content TEXT DEFAULT '',
+                extracted_content TEXT DEFAULT '',
                 author TEXT DEFAULT '',
                 url TEXT DEFAULT '',
                 published_at TEXT DEFAULT '',
@@ -180,6 +182,20 @@ impl Db {
         if has_feed_proxy == 0 {
             conn.execute(
                 "ALTER TABLE feeds ADD COLUMN use_proxy INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let has_extracted: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM pragma_table_info('articles') WHERE name='extracted_content'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if has_extracted == 0 {
+            conn.execute(
+                "ALTER TABLE articles ADD COLUMN extracted_content TEXT DEFAULT ''",
                 [],
             )
             .map_err(|e| e.to_string())?;
@@ -390,7 +406,7 @@ impl Db {
             args.push(Box::new(format!("%{s}%")));
         }
         let sql = format!(
-            "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, a.content,
+            "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, a.content, a.extracted_content,
                     a.author, a.url, a.published_at, a.is_read, a.is_starred
              FROM articles a LEFT JOIN feeds f ON f.id=a.feed_id
              WHERE {}
@@ -409,11 +425,12 @@ impl Db {
                     title: r.get(4)?,
                     summary: r.get(5)?,
                     content: r.get(6)?,
-                    author: r.get(7)?,
-                    url: r.get(8)?,
-                    published_at: r.get::<_, Option<String>>(9)?.unwrap_or_default(),
-                    is_read: r.get::<_, i64>(10)? != 0,
-                    is_starred: r.get::<_, i64>(11)? != 0,
+                    extracted_content: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    author: r.get(8)?,
+                    url: r.get(9)?,
+                    published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    is_read: r.get::<_, i64>(11)? != 0,
+                    is_starred: r.get::<_, i64>(12)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -425,15 +442,13 @@ impl Db {
         Ok(all.into_iter().find(|a| a.id == id))
     }
 
-    pub fn update_article_content(&self, id: i64, content: &str, only_if_empty: bool) -> Result<(), String> {
+    pub fn update_article_extracted_content(&self, id: i64, content: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        let sql = if only_if_empty {
-            "UPDATE articles SET content=?1 WHERE id=?2 AND content=''"
-        } else {
-            "UPDATE articles SET content=?1 WHERE id=?2"
-        };
-        conn.execute(sql, params![content, id])
-            .map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE articles SET extracted_content=?1 WHERE id=?2",
+            params![content, id],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -536,6 +551,14 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn
             .query_row("SELECT COUNT(1) FROM articles WHERE is_read=0", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(n)
+    }
+
+    pub fn starred_count(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(1) FROM articles WHERE is_starred=1", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         Ok(n)
     }

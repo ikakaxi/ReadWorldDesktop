@@ -24,12 +24,19 @@ pub struct AppSettings {
     pub reader_web_mode: bool,
     /// 显示/隐藏侧栏快捷键（如 Ctrl+B、F2；空 = 未设置）。
     pub sidebar_hotkey: String,
+    /// 专注阅读（隐藏侧栏与文章列表）快捷键（如 Ctrl+L、F3；空 = 未设置）。
+    pub web_full_hotkey: String,
     /// 窗口位置记忆（None = 首次启动交给系统居中）。
     pub window_left: Option<f64>,
     pub window_top: Option<f64>,
     pub window_width: f64,
     pub window_height: f64,
     pub window_maximized: bool,
+    /// 上次选中的侧栏节点（all / unread / starred / feed / group）
+    pub last_selected_kind: String,
+    pub last_selected_id: i64,
+    /// 上次打开的文章 id（0 = 无）
+    pub last_article_id: i64,
 }
 
 impl Default for AppSettings {
@@ -52,11 +59,15 @@ impl Default for AppSettings {
             sync_feed_selection: true,
             reader_web_mode: true,
             sidebar_hotkey: "Ctrl+B".into(),
+            web_full_hotkey: "Ctrl+L".into(),
             window_left: None,
             window_top: None,
             window_width: 1200.0,
             window_height: 780.0,
             window_maximized: false,
+            last_selected_kind: "all".into(),
+            last_selected_id: 0,
+            last_article_id: 0,
         }
     }
 }
@@ -108,10 +119,14 @@ mod tests {
         assert!(s.sync_feed_selection);
         assert!(s.reader_web_mode);
         assert_eq!(s.sidebar_hotkey, "Ctrl+B");
+        assert_eq!(s.web_full_hotkey, "Ctrl+L");
         assert!(s.window_left.is_none() && s.window_top.is_none());
         assert_eq!(s.window_width, 1200.0);
         assert_eq!(s.window_height, 780.0);
         assert!(!s.window_maximized);
+        assert_eq!(s.last_selected_kind, "all");
+        assert_eq!(s.last_selected_id, 0);
+        assert_eq!(s.last_article_id, 0);
     }
 
     #[test]
@@ -140,11 +155,15 @@ mod tests {
             sync_feed_selection: false,
             reader_web_mode: false,
             sidebar_hotkey: "Alt+Q".into(),
+            web_full_hotkey: "Alt+L".into(),
             window_left: Some(12.5),
             window_top: Some(48.0),
             window_width: 1440.0,
             window_height: 900.0,
             window_maximized: true,
+            last_selected_kind: "feed".into(),
+            last_selected_id: 7,
+            last_article_id: 123,
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: AppSettings = serde_json::from_str(&text).unwrap();

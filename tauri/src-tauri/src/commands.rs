@@ -135,6 +135,7 @@ pub struct TreeDataFull {
     pub feeds: Vec<db::Feed>,
     pub unread_by_feed: std::collections::HashMap<i64, i64>,
     pub total_unread: i64,
+    pub starred_count: i64,
     pub default_group_id: i64,
 }
 
@@ -157,6 +158,7 @@ pub fn get_tree(state: tauri::State<AppState>) -> Result<TreeDataFull, String> {
     let feeds = state.db.get_feeds()?;
     let unread = state.db.unread_by_feed()?;
     let total = state.db.total_unread()?;
+    let starred_count = state.db.starred_count()?;
     let default_group_id = groups
         .iter()
         .find(|g| g.is_default)
@@ -168,6 +170,7 @@ pub fn get_tree(state: tauri::State<AppState>) -> Result<TreeDataFull, String> {
         feeds,
         unread_by_feed: unread,
         total_unread: total,
+        starred_count,
         default_group_id,
     })
 }
@@ -517,6 +520,7 @@ pub async fn fetch_article_full_text(
     article_id: i64,
     force: bool,
 ) -> Result<String, String> {
+    let _ = force;
     let article = state
         .db
         .get_article(article_id)?
@@ -532,21 +536,13 @@ pub async fn fetch_article_full_text(
     let client = state.client_with_proxy(use_proxy)?;
     let (page_html, _ct, final_url) = net::get_text(&client, &article.url).await?;
     let extracted = extract::extract(&page_html, &article.summary, &final_url);
-    let baseline = if article.content.trim().is_empty() {
-        article.summary.clone()
-    } else {
-        article.content.clone()
-    };
-    let baseline_len = extract::to_plain_text(&baseline, usize::MAX).len();
-    let extracted_len = extract::to_plain_text(&extracted, usize::MAX).len();
-    if !extracted.trim().is_empty() && extracted_len > baseline_len {
-        let only_if_empty = !force && !article.content.trim().is_empty();
-        // 与 语义一致：自动补全只填空缺正文；手动重试允许覆盖
-        state.db.update_article_content(article_id, &extracted, only_if_empty || (!force && article.content.trim().is_empty()))?;
-        Ok(extracted)
-    } else {
-        Err("未能提取出更完整的正文".into())
+    if extracted.trim().is_empty() {
+        return Err("未能提取出正文".into());
     }
+    state
+        .db
+        .update_article_extracted_content(article_id, &extracted)?;
+    Ok(extracted)
 }
 
 // ---------- OPML 导入 / 导出 ----------

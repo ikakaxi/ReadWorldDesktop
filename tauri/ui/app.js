@@ -24,6 +24,7 @@ const ICONS = {
   x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
   link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
   panel: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/>',
+  list: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="8" y1="8" x2="18" y2="8"/><line x1="8" y1="12" x2="18" y2="12"/><line x1="8" y1="16" x2="18" y2="16"/>',
 };
 // 刷新/盾牌等图标使用系统字体 Segoe Fluent Icons/MDL2 字形
 const GLYPH_ICONS = { refresh: "\uE72C", refreshAll: "\uE72C", shield: "\uEA18" };
@@ -74,6 +75,7 @@ const state = {
   unreadOnly: new Set(), // 开启「只看未读」的节点（feed:id / group:id）
   autoTimer: null,
   webShowing: false,  // 子 webview（网页视图）当前是否可见
+  webFull: false,     // 专注阅读：隐藏侧栏与文章列表，阅读区占满整行（仅会话内）
   webArticleId: null, // 子 webview 当前加载的文章 id（重复点击当前文章时不做任何动作）
   adblockCount: 0,    // 本次页面已拦截广告请求数
   adblockUrls: [],    // 去重后的已拦截 URL（盾牌点击展示）
@@ -106,6 +108,15 @@ async function saveSettings() {
   await invoke("save_settings", { newSettings: state.settings }).catch((e) => setStatus("保存设置失败：" + e));
 }
 
+// 记录当前选中的侧栏节点与正在阅读的文章，供下次启动恢复
+function saveSelectionState() {
+  if (!state.settings) return;
+  state.settings.last_selected_kind = state.selected.kind;
+  state.settings.last_selected_id = state.selected.id;
+  state.settings.last_article_id = state.current ? state.current.id : 0;
+  saveSettings();
+}
+
 // ---------- 侧栏树 ----------
 function computeTree() {
   const t = state.tree;
@@ -122,6 +133,8 @@ function computeTree() {
 function unreadOf(kind, id) {
   const t = state.tree;
   if (kind === "all") return t.total_unread;
+  if (kind === "unread") return t.total_unread;
+  if (kind === "starred") return t.starred_count || 0;
   if (kind === "feed") return t.unread_by_feed[id] || 0;
   if (kind === "group") {
     const { groups } = computeTree();
@@ -421,6 +434,7 @@ async function openArticle(a, row) {
   // 网页视图下重复点击当前文章：不做任何动作
   if (state.settings.reader_web_mode && a.url && state.webArticleId === a.id) return;
   state.current = a;
+  saveSelectionState();
   document.querySelectorAll(".art-row.selected").forEach((n) => n.classList.remove("selected"));
   if (row) row.classList.add("selected");
   $("reader-header").style.display = "flex";
@@ -440,7 +454,7 @@ async function openArticle(a, row) {
     syncWebBounds();
     state.webArticleId = a.id;
     invoke("web_show", { url: a.url, feedId: a.feed_id })
-      .then(() => { state.webShowing = true; })
+      .then(() => { state.webShowing = true; syncWebBounds(); })
       .catch((e) => { hideLoadBar(); setStatus("网页视图加载失败：" + e); state.webShowing = false; state.webArticleId = null; });
     if (!a.is_read && state.settings.mark_read_on_open) markArticleRead(a, true);
     if (state.settings.sync_feed_selection) syncSelectFeed(a.feed_id);
@@ -459,35 +473,33 @@ async function openArticle(a, row) {
     $("article-content").innerHTML = sanitizeHtml(html) || "<p>（无正文，点击右上角按钮打开原文链接）</p>";
   };
 
-  let content = a.content && a.content.trim() ? a.content : a.summary || "";
-  if (!a.content || !a.content.trim()) {
-    if (a.url) {
-      showLoadBar();
-      $("article-content").innerHTML = sanitizeHtml(content) || "";
-      invoke("fetch_article_full_text", { articleId: a.id, force: false })
-        .then((html) => {
-          if (state.current && state.current.id === a.id) {
-            a.content = html;
-            render(html);
-            const row = document.querySelector(`.art-row[data-id="${a.id}"]`);
-            if (row) {
-              const prev = row.querySelector(".art-preview");
-              if (prev) prev.textContent = a.summary || "";
-            }
-          }
-        })
-        .catch(() => render(content));
-      return;
-    }
-  }
-  render(content);
-
-  // 打开即标已读
-  if (!a.is_read && state.settings.mark_read_on_open) {
-    markArticleRead(a, true);
-  }
-  // 同步选中侧栏订阅源
+  // 打开即标已读 / 同步选中侧栏订阅源
+  if (!a.is_read && state.settings.mark_read_on_open) markArticleRead(a, true);
   if (state.settings.sync_feed_selection) syncSelectFeed(a.feed_id);
+
+  // 文本模式优先显示已缓存的正文提取结果；没有则抓原文提取正文，
+  // 提取失败再回退到 RSS 内容/摘要。
+  const fallbackContent = a.content && a.content.trim() ? a.content : a.summary || "";
+  if (a.extracted_content && a.extracted_content.trim()) {
+    render(a.extracted_content);
+    return;
+  }
+  if (!a.url) {
+    render(fallbackContent);
+    return;
+  }
+  showLoadBar();
+  $("article-content").innerHTML = '<p style="color:var(--text-secondary)">正在提取正文…</p>';
+  invoke("fetch_article_full_text", { articleId: a.id, force: false })
+    .then((html) => {
+      if (state.current && state.current.id === a.id) {
+        a.extracted_content = html;
+        render(html);
+      }
+    })
+    .catch(() => {
+      if (state.current && state.current.id === a.id) render(fallbackContent);
+    });
 }
 
 // ---------- 顶部加载条（叠在文章头部底边，网页导航/全文提取共用） ----------
@@ -526,12 +538,22 @@ function syncWebBounds() {
   const r = $("reader").getBoundingClientRect();
   const h = $("reader-header").getBoundingClientRect();
   const height = r.height - h.height;
-  if (height <= 0) return;
+  // 启动恢复时窗口可能尚未显示、布局高度为 0；稍后重试，避免子视图停在初始窗口外位置
+  if (height <= 0 || r.width <= 0) {
+    const tries = (syncWebBounds._tries || 0) + 1;
+    if (tries <= 50) {
+      syncWebBounds._tries = tries;
+      setTimeout(syncWebBounds, 100);
+    }
+    return;
+  }
+  syncWebBounds._tries = 0;
   invoke("web_bounds", { x: r.left, y: r.top + h.height, width: r.width, height }).catch(() => {});
 }
 new ResizeObserver(syncWebBounds).observe($("reader"));
 new ResizeObserver(syncWebBounds).observe($("reader-header"));
 window.addEventListener("resize", syncWebBounds);
+window.addEventListener("focus", syncWebBounds);
 
 function updateReaderButtons() {
   const a = state.current;
@@ -549,6 +571,11 @@ function updateReaderButtons() {
   floatBtn.title = hideFloat
     ? "隐藏网页浮框：已开启（点击关闭并刷新当前页）"
     : "隐藏网页浮框：已关闭（点击开启并刷新当前页）";
+  const fullBtn = $("btn-web-full");
+  fullBtn.classList.toggle("on", !!state.webFull);
+  fullBtn.title = state.webFull
+    ? "专注阅读：已开启（点击恢复侧栏与文章列表）"
+    : "专注阅读：隐藏侧栏与文章列表，让阅读区占满窗口";
   // 广告拦截盾牌（开启广告过滤时显示，绿=生效中，灰=已暂停）
   const showShield = !!(state.settings && state.settings.block_ads);
   $("btn-adblock").style.display = showShield ? "" : "none";
@@ -664,12 +691,14 @@ async function markArticleRead(a, read) {
   updateUnreadUI();
 }
 
-$("btn-star").addEventListener("click", async () => {
-  const a = state.current;
-  if (!a) return;
+async function toggleArticleStar(a) {
   a.is_starred = !a.is_starred;
   await invoke("set_article_starred", { id: a.id, starred: a.is_starred });
-  updateReaderButtons();
+  if (state.tree) {
+    state.tree.starred_count = Math.max(0, (state.tree.starred_count || 0) + (a.is_starred ? 1 : -1));
+    renderTree();
+  }
+  if (state.current && state.current.id === a.id) updateReaderButtons();
   const row = document.querySelector(`.art-row[data-id="${a.id}"]`);
   if (row) {
     let star = row.querySelector(".art-star");
@@ -681,6 +710,11 @@ $("btn-star").addEventListener("click", async () => {
     } else if (!a.is_starred && star) star.remove();
   }
   if (state.selected.kind === "starred" && !a.is_starred) loadArticles();
+}
+
+$("btn-star").addEventListener("click", () => {
+  const a = state.current;
+  if (a) toggleArticleStar(a);
 });
 
 $("btn-read").addEventListener("click", () => {
@@ -694,6 +728,28 @@ $("article-list").addEventListener("dblclick", (e) => {
   if (!row) return;
   const a = state.articles.find((x) => x.id === Number(row.dataset.id));
   if (a && a.url) invoke("open_external", { url: a.url });
+});
+
+// 文章列表右键：自定义菜单（替代 WebView 默认的返回/刷新/打印等浏览器菜单）
+$("article-list").addEventListener("contextmenu", (e) => {
+  e.preventDefault();
+  const row = e.target.closest(".art-row");
+  if (!row) {
+    hideMenu();
+    return;
+  }
+  const a = state.articles.find((x) => x.id === Number(row.dataset.id));
+  if (!a) return;
+  const items = [
+    { label: a.is_read ? "标为未读" : "标为已读", action: () => markArticleRead(a, !a.is_read) },
+    { label: a.is_starred ? "取消收藏" : "收藏", action: () => toggleArticleStar(a) },
+  ];
+  if (a.url) {
+    items.push({ sep: true });
+    items.push({ label: "复制链接", action: () => copyText(a.url, "链接已复制") });
+    items.push({ label: "在浏览器中打开原文", action: () => invoke("open_external", { url: a.url }) });
+  }
+  showMenu(e.clientX, e.clientY, items);
 });
 
 $("btn-open-web").addEventListener("click", () => {
@@ -718,6 +774,7 @@ $("btn-copy").addEventListener("click", async () => {
   }
 });
 
+$("btn-web-full").addEventListener("click", toggleWebFull);
 $("btn-hide-float").addEventListener("click", async () => {
   if (!state.settings) return;
   const currentlyOn = state.settings.hide_floaters !== false;
@@ -748,7 +805,7 @@ $("btn-retry").addEventListener("click", () => {
   invoke("fetch_article_full_text", { articleId: a.id, force: true })
     .then((html) => {
       if (state.current && state.current.id === a.id) {
-        a.content = html;
+        a.extracted_content = html;
         hideLoadBar();
         $("article-content").innerHTML = sanitizeHtml(html);
       }
@@ -771,6 +828,11 @@ function syncSelectFeed(feedId) {
 
 // ---------- 节点选择 ----------
 function selectNode(node, silent) {
+  if (state.webFull) {
+    state.webFull = false;
+    $("app").classList.remove("web-full");
+    updateReaderButtons();
+  }
   state.selected = { kind: node.kind, id: node.id, name: node.name };
   state.current = null;
   $("reader-header").style.display = "none";
@@ -787,6 +849,7 @@ function selectNode(node, silent) {
   updateEmptyState();
   renderTree();
   if (!silent) {
+    saveSelectionState();
     state.rawArticles = [];
     loadArticles();
   }
@@ -872,10 +935,53 @@ function showMenu(x, y, items) {
   menu.classList.add("show");
   $("ctx-menu-backdrop").classList.add("show");
   const rect = menu.getBoundingClientRect();
-  menu.style.left = Math.min(x, window.innerWidth - rect.width - 8) + "px";
-  menu.style.top = Math.min(y, window.innerHeight - rect.height - 8) + "px";
+  let left = Math.max(4, Math.min(x, window.innerWidth - rect.width - 8));
+  let top = Math.max(4, Math.min(y, window.innerHeight - rect.height - 8));
+  // 原生子 webview 在阅读区盖住主界面 HTML，右键菜单若跨入该区域会被截断；
+  // 有子 webview 显示时把菜单挪到其左侧/上方等不被遮挡的位置。
+  if (state.webShowing && state.settings && state.settings.reader_web_mode) {
+    const rr = $("reader").getBoundingClientRect();
+    const hr = $("reader-header").getBoundingClientRect();
+    const child = { left: rr.left, top: rr.top + hr.height, right: rr.right, bottom: rr.bottom };
+    const overlaps = (l, t) => l < child.right && l + rect.width > child.left && t < child.bottom && t + rect.height > child.top;
+    if (overlaps(left, top)) {
+      const candidates = [
+        { left: child.left - rect.width - 8, top },
+        { left: child.right + 8, top },
+        { left, top: child.top - rect.height - 8 },
+        { left, top: child.bottom + 8 },
+      ];
+      for (const c of candidates) {
+        if (c.left < 4 || c.top < 4 || c.left + rect.width > window.innerWidth - 4 || c.top + rect.height > window.innerHeight - 4) continue;
+        if (!overlaps(c.left, c.top)) { left = c.left; top = c.top; break; }
+      }
+    }
+  }
+  menu.style.left = left + "px";
+  menu.style.top = top + "px";
+  watchMenuFocus();
 }
+let _menuFocusTimer = null;
+function stopMenuFocusWatch() {
+  if (_menuFocusTimer) {
+    clearInterval(_menuFocusTimer);
+    _menuFocusTimer = null;
+  }
+}
+function watchMenuFocus() {
+  stopMenuFocusWatch();
+  if (!document.hasFocus()) return;
+  // 点击原生子 webview（网页内容）时主界面失焦，右键菜单应收起
+  _menuFocusTimer = setInterval(() => {
+    if (!$("ctx-menu").classList.contains("show")) { stopMenuFocusWatch(); return; }
+    if (!document.hasFocus()) hideMenu();
+  }, 120);
+}
+window.addEventListener("blur", () => {
+  if ($("ctx-menu").classList.contains("show")) hideMenu();
+});
 function hideMenu() {
+  stopMenuFocusWatch();
   $("ctx-menu").classList.remove("show");
   $("ctx-menu-backdrop").classList.remove("show");
 }
@@ -889,7 +995,7 @@ $("ctx-menu-backdrop").addEventListener("contextmenu", (e) => {
 });
 document.addEventListener("click", hideMenu);
 document.addEventListener("contextmenu", (e) => {
-  if (!e.target.closest(".node")) hideMenu();
+  if (!e.target.closest(".node") && !e.target.closest("#article-list")) hideMenu();
 });
 
 function showNodeMenu(kind, id, name, x, y) {
@@ -1328,6 +1434,7 @@ function settingsModal() {
     <div class="m-sep"></div>
     <div class="m-section">快捷键</div>
     <div class="m-grid"><span class="m-lbl">显示/隐藏侧栏</span><input type="text" id="s-hotkey" readonly title="点击此框后按下组合键完成录制（需带 Ctrl/Alt/Shift，或单独的 F1~F12）；Delete 或 Backspace 清除快捷键"/></div>
+    <div class="m-grid"><span class="m-lbl">专注阅读</span><input type="text" id="s-web-full-hotkey" readonly title="点击此框后按下组合键完成录制（需带 Ctrl/Alt/Shift，或单独的 F1~F12）；Delete 或 Backspace 清除快捷键"/></div>
     <div class="m-sep"></div>
     <div class="m-section">系统</div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-notify" ${s.new_article_notify ? "checked" : ""}/> 新文章时弹出托盘通知</label></div>
@@ -1339,27 +1446,31 @@ function settingsModal() {
   $("m-tb-close").addEventListener("click", closeModal);
 
   // 快捷键录制：按下组合键即显示，Delete/Backspace 清除
-  let hotkey = s.sidebar_hotkey || "Ctrl+B";
-  const hkBox = $("s-hotkey");
-  hkBox.value = hotkey;
-  hkBox.onkeydown = (e) => {
-    e.preventDefault();
-    if (e.key === "Delete" || e.key === "Backspace") {
-      hotkey = "";
-      hkBox.value = "";
-      return;
-    }
-    if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
-    const isFn = /^F([1-9]|1[0-2])$/.test(e.key);
-    const parts = [];
-    if (e.ctrlKey) parts.push("Ctrl");
-    if (e.altKey) parts.push("Alt");
-    if (e.shiftKey) parts.push("Shift");
-    if (parts.length === 0 && !isFn) return; // 仅接受带修饰键的组合或单独的 F 键
-    parts.push(isFn ? e.key : e.key.length === 1 ? e.key.toUpperCase() : e.key);
-    hotkey = parts.join("+");
-    hkBox.value = hotkey;
+  const setupHotkeyInput = (box, initial) => {
+    let value = initial || "";
+    box.value = value;
+    box.onkeydown = (e) => {
+      e.preventDefault();
+      if (e.key === "Delete" || e.key === "Backspace") {
+        value = "";
+        box.value = "";
+        return;
+      }
+      if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return;
+      const isFn = /^F([1-9]|1[0-2])$/.test(e.key);
+      const parts = [];
+      if (e.ctrlKey) parts.push("Ctrl");
+      if (e.altKey) parts.push("Alt");
+      if (e.shiftKey) parts.push("Shift");
+      if (parts.length === 0 && !isFn) return; // 仅接受带修饰键的组合或单独的 F 键
+      parts.push(isFn ? e.key : e.key.length === 1 ? e.key.toUpperCase() : e.key);
+      value = parts.join("+");
+      box.value = value;
+    };
+    return () => value;
   };
+  const getSidebarHotkey = setupHotkeyInput($("s-hotkey"), s.sidebar_hotkey ?? "Ctrl+B");
+  const getWebFullHotkey = setupHotkeyInput($("s-web-full-hotkey"), s.web_full_hotkey ?? "Ctrl+L");
 
   $("m-cancel").onclick = closeModal;
   $("m-ok").onclick = () => {
@@ -1373,7 +1484,8 @@ function settingsModal() {
     s.block_ads = $("m-blockads").checked;
     s.new_article_notify = $("m-notify").checked;
     s.minimize_to_tray = $("m-tray").checked;
-    s.sidebar_hotkey = hotkey;
+    s.sidebar_hotkey = getSidebarHotkey();
+    s.web_full_hotkey = getWebFullHotkey();
     saveSettings().then(() => {
       applyTheme();
       applyReaderModeUI();
@@ -1388,11 +1500,32 @@ function settingsModal() {
 
 $("btn-settings").addEventListener("click", settingsModal);
 
-// ---------- 工具条：侧栏开关 / 网页文本 chips / OPML ----------
+// ---------- 工具条：侧栏 / 专注阅读 / 网页文本 chips / OPML ----------
 function toggleSidebar() {
+  if (state.webFull) {
+    state.webFull = false;
+    $("app").classList.remove("web-full");
+    $("app").classList.remove("sidebar-hidden");
+    state.settings.sidebar_visible = true;
+    saveSettings();
+    updateReaderButtons();
+    syncWebBounds();
+    return;
+  }
   $("app").classList.toggle("sidebar-hidden");
   state.settings.sidebar_visible = !$("app").classList.contains("sidebar-hidden");
   saveSettings();
+  syncWebBounds();
+}
+function toggleWebFull() {
+  if (!state.current) {
+    setStatus("请先打开一篇文章");
+    return;
+  }
+  state.webFull = !state.webFull;
+  $("app").classList.toggle("web-full", state.webFull);
+  updateReaderButtons();
+  syncWebBounds();
 }
 $("btn-sidebar").addEventListener("click", toggleSidebar);
 
@@ -1588,13 +1721,28 @@ async function exportOpmlRun() {
 
 // ---------- 搜索 ----------
 let searchTimer = null;
+function syncSearchClear() {
+  $("search-clear").classList.toggle("show", $("search-input").value.length > 0);
+}
 $("search-input").addEventListener("input", (e) => {
+  syncSearchClear();
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     state.search = e.target.value.trim();
     updateListTitle();
     loadArticles();
   }, 250);
+});
+$("search-clear").addEventListener("click", (e) => {
+  e.stopPropagation();
+  clearTimeout(searchTimer);
+  const input = $("search-input");
+  input.value = "";
+  state.search = "";
+  syncSearchClear();
+  updateListTitle();
+  loadArticles();
+  input.focus();
 });
 
 // ---------- 分隔条拖拽 ----------
@@ -1636,14 +1784,22 @@ function setupAutoRefresh() {
 }
 
 // ---------- 快捷键 ----------
-// 解析设置里的侧栏快捷键字符串（如 Ctrl+B、Alt+D、F2）
-function hotkeyMatches(e) {
-  const hk = ((state.settings && state.settings.sidebar_hotkey) || "Ctrl+B").trim();
+// 解析设置里的快捷键字符串（如 Ctrl+B、Alt+D、F2）
+function hotkeyMatchesString(e, hk) {
+  hk = (hk || "").trim();
   if (!hk) return false;
   const parts = hk.split("+").map((s) => s.trim().toLowerCase());
   const keyName = parts.pop();
   if (needMods(parts).ctrl !== e.ctrlKey || needMods(parts).alt !== e.altKey || needMods(parts).shift !== e.shiftKey) return false;
   return e.key.toLowerCase() === keyName;
+}
+function hotkeyMatches(e) {
+  const hk = state.settings && state.settings.sidebar_hotkey != null ? state.settings.sidebar_hotkey : "Ctrl+B";
+  return hotkeyMatchesString(e, hk);
+}
+function webFullHotkeyMatches(e) {
+  const hk = state.settings && state.settings.web_full_hotkey != null ? state.settings.web_full_hotkey : "Ctrl+L";
+  return hotkeyMatchesString(e, hk);
 }
 function needMods(parts) {
   return {
@@ -1659,6 +1815,11 @@ document.addEventListener("keydown", (e) => {
     toggleSidebar();
     return;
   }
+  if (webFullHotkeyMatches(e)) {
+    e.preventDefault();
+    toggleWebFull();
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
     $("search-input").focus();
@@ -1672,6 +1833,7 @@ document.addEventListener("keydown", (e) => {
     if (document.activeElement === $("search-input") && state.search) {
       $("search-input").value = "";
       state.search = "";
+      syncSearchClear();
       updateListTitle();
       loadArticles();
     }
@@ -1705,6 +1867,8 @@ async function init() {
   setStatus("初始化中…");
   // 图标
   $("search-icon").innerHTML = icon("search");
+  $("search-clear").innerHTML = icon("x");
+  syncSearchClear();
   $("add-btn").innerHTML = icon("plus");
   $("btn-refresh-all").innerHTML = icon("refreshAll");
   $("btn-settings").innerHTML = icon("settings");
@@ -1723,8 +1887,40 @@ async function init() {
   if (!state.settings.sidebar_visible) $("app").classList.add("sidebar-hidden");
 
   await loadTree();
-  selectNode({ kind: "all", id: 0, name: "全部文章" });
+
+  // 恢复上次选中的侧栏节点与文章（节点不存在则回退到全部文章）
+  const savedKind = state.settings.last_selected_kind || "all";
+  const savedId = state.settings.last_selected_id || 0;
+  let restored = { kind: "all", id: 0, name: "全部文章" };
+  if (savedKind === "feed") {
+    const f = state.tree.feeds.find((x) => x.id === savedId);
+    if (f) restored = { kind: "feed", id: f.id, name: f.title };
+  } else if (savedKind === "group") {
+    const g = state.tree.groups.find((x) => x.id === savedId);
+    if (g) restored = { kind: "group", id: g.id, name: g.name };
+  } else if (savedKind === "unread") {
+    restored = { kind: "unread", id: 0, name: "未读" };
+  } else if (savedKind === "starred") {
+    restored = { kind: "starred", id: 0, name: "收藏" };
+  }
+  selectNode(restored, true);
+  await loadArticles();
   updateListTitle();
+  const savedArticleId = state.settings.last_article_id || 0;
+  const restoredArticle = savedArticleId
+    ? state.articles.find((a) => a.id === savedArticleId)
+    : null;
+  if (restoredArticle) {
+    const row = document.querySelector(`.art-row[data-id="${restoredArticle.id}"]`);
+    openArticle(restoredArticle, row);
+  } else if (savedArticleId) {
+    state.settings.last_article_id = 0;
+    saveSelectionState();
+  }
+  // 启动时窗口尚未展示完，布局稳定后再同步一次网页视图 bounds
+  requestAnimationFrame(syncWebBounds);
+  setTimeout(syncWebBounds, 120);
+  setTimeout(syncWebBounds, 500);
   setupAutoRefresh();
   setStatus("就绪");
   document.title = `Read World - ${state.tree.total_unread} 条未读`;

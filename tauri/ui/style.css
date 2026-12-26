@@ -167,9 +167,13 @@ html, body {
 }
 #sidebar.hidden { display: none; }
 #app.sidebar-hidden { grid-template-columns: 0px 0px var(--list-w, 340px) 5px 1fr; }
+/* 专注阅读：侧栏与文章列表一起收起，阅读/网页区占满整行 */
+#app.web-full { grid-template-columns: 0px 0px 0px 0px 1fr; }
 /* 不能 display:none——侧栏仍在 grid 中占位，隐藏后会导致后续列错位；
    压到 0 宽并藏掉内容，列序保持 侧栏|分隔|列表|分隔|阅读 不变 */
 #app.sidebar-hidden #sidebar { min-width: 0; overflow: hidden; padding-left: 0; padding-right: 0; visibility: hidden; }
+#app.web-full #sidebar,
+#app.web-full #list-pane { min-width: 0; overflow: hidden; padding-left: 0; padding-right: 0; visibility: hidden; }
 
 .side-label {
   font-size: 11.5px;
@@ -348,8 +352,18 @@ html, body {
 #search-box input {
   border: none; outline: none; background: transparent;
   color: var(--text-primary);
-  font-size: 12.5px; width: 100%;
+  font-size: 12.5px; flex: 1; min-width: 0;
 }
+#search-box .search-clear {
+  display: none;
+  width: 18px; height: 18px; padding: 0;
+  border: none; border-radius: 2px; background: transparent;
+  color: var(--text-secondary); cursor: pointer;
+  align-items: center; justify-content: center; flex: none;
+}
+#search-box .search-clear.show { display: inline-flex; }
+#search-box .search-clear:hover { background: var(--control-hover); color: var(--text-primary); }
+#search-box .search-clear svg { width: 10px; height: 10px; color: currentColor; }
 #article-list { flex: 1; min-height: 0; overflow-y: auto; scroll-behavior: smooth; }
 .art-row {
   padding: 9px 10px 9px 12px;
