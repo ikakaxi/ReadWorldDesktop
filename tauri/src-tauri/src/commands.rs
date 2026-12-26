@@ -397,15 +397,12 @@ pub async fn add_selected_feeds(
         }
     }
     if pending.is_empty() {
-        if !failed.is_empty() {
-            let list = failed
-                .iter()
-                .map(|f| format!("{}（{}）", f.title, f.reason))
-                .collect::<Vec<_>>()
-                .join("、");
-            return Err(format!("添加失败：{}", list));
-        }
-        return Err("该订阅源已存在。".into());
+        // 即使全部失败/全部已存在也返回结构化结果，前端提示格式与首次添加保持一致
+        return Ok(AddFeedsResult {
+            added: 0,
+            skipped,
+            failed,
+        });
     }
     let items_of = |parsed: &net::ParsedFeedData| {
         parsed
