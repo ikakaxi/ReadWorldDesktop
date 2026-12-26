@@ -703,7 +703,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 8px;
+  padding: 6px 10px;
   cursor: pointer;
   user-select: none;
 }
@@ -741,20 +741,11 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.modal .pick-group-icon {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-secondary);
-}
-.modal .pick-group-icon svg { width: 14px; height: 14px; }
 .modal .pick-group-count { flex: none; font-size: 11.5px; color: var(--text-secondary); }
 .modal .pick-group-node.collapsed .pick-group-children { display: none; }
-.modal .pick-child { padding-left: 68px; }
-.modal .pick-standalone { padding: 6px 10px; }
+.modal .pick-child { padding-left: 48px; }
+.modal .pick-standalone { padding: 6px 10px; gap: 6px; }
+.modal .pick-standalone-indent { flex: none; width: 18px; }
 .modal .btn:disabled { opacity: .5; cursor: default; pointer-events: none; }
 .btn {
   border: 1px solid var(--control-border);

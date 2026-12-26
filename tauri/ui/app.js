@@ -1632,7 +1632,6 @@ function pickDiscoveredFeedsModal(discovered) {
           <div class="pick-group-row">
             <button class="pick-twisty" type="button" title="展开/收起">${icon("chevron")}</button>
             <input type="checkbox" class="pick-group-cb" checked title="选择/取消该组全部子源"/>
-            <span class="pick-group-icon">${icon("folder")}</span>
             <span class="pick-group-name">${escapeHtml(name)}</span>
             <span class="pick-group-count">${d.feeds.length}</span>
           </div>
@@ -1642,6 +1641,7 @@ function pickDiscoveredFeedsModal(discovered) {
         const f = d.feeds[0];
         const tip = [f.title, f.url].filter(Boolean).join("\n");
         listHtml += `<label class="pick-item pick-standalone" title="${escapeHtml(tip)}">
+          <span class="pick-standalone-indent"></span>
           <input type="checkbox" class="pick-item-cb" value="${di}:0" checked/>
           <span class="pick-item-main">
             <span class="pick-item-title">${escapeHtml(f.title || f.url)}</span>
