@@ -1,7 +1,7 @@
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -17,6 +17,7 @@ pub struct Group {
     pub sort_order: i64,
     pub is_default: bool,
     pub use_proxy: bool,
+    pub pinned: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -48,6 +49,17 @@ pub struct Article {
     pub published_at: String,
     pub is_read: bool,
     pub is_starred: bool,
+    /// 阅读滚动进度（0~1，仅单篇详情查询返回真实值，列表为 0）。
+    pub reading_progress: f64,
+}
+
+#[derive(Serialize, Clone)]
+pub struct ArticlePage {
+    pub items: Vec<Article>,
+    /// 按当前筛选（含只看未读、搜索）匹配的总数。
+    pub total: i64,
+    /// 同 scope + 搜索，但不受「只看未读」限制的总数（用于空状态判断）。
+    pub total_all: i64,
 }
 
 #[derive(Deserialize, Clone)]
@@ -143,14 +155,23 @@ impl Db {
         )
         .map_err(|e| e.to_string())?;
 
-        let has_default: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM pragma_table_info('groups') WHERE name='is_default'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if has_default == 0 {
+        let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        let _ = conn.pragma_update(None, "foreign_keys", "ON");
+        let _ = conn.pragma_update(None, "recursive_triggers", "ON");
+
+        let column_exists = |table: &str, col: &str| -> Result<bool, String> {
+            let n: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(1) FROM pragma_table_info('{table}') WHERE name=?1"),
+                    params![col],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            Ok(n > 0)
+        };
+
+        if !column_exists("groups", "is_default")? {
             conn.execute(
                 "ALTER TABLE groups ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0",
                 [],
@@ -158,48 +179,99 @@ impl Db {
             .map_err(|e| e.to_string())?;
         }
         // 分组 / 订阅源级代理开关（全局代理关闭时生效）
-        let has_group_proxy: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM pragma_table_info('groups') WHERE name='use_proxy'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if has_group_proxy == 0 {
+        if !column_exists("groups", "use_proxy")? {
             conn.execute(
                 "ALTER TABLE groups ADD COLUMN use_proxy INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .map_err(|e| e.to_string())?;
         }
-        let has_feed_proxy: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM pragma_table_info('feeds') WHERE name='use_proxy'",
+        if !column_exists("groups", "pinned")? {
+            conn.execute(
+                "ALTER TABLE groups ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
                 [],
-                |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        if has_feed_proxy == 0 {
+        }
+        if !column_exists("feeds", "use_proxy")? {
             conn.execute(
                 "ALTER TABLE feeds ADD COLUMN use_proxy INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .map_err(|e| e.to_string())?;
         }
-        let has_extracted: i64 = conn
-            .query_row(
-                "SELECT COUNT(1) FROM pragma_table_info('articles') WHERE name='extracted_content'",
+        if !column_exists("feeds", "sort_order")? {
+            conn.execute(
+                "ALTER TABLE feeds ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0",
                 [],
-                |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        if has_extracted == 0 {
+            // 首次新增排序字段：按原 id 顺序初始化
+            conn.execute("UPDATE feeds SET sort_order=id", [])
+                .map_err(|e| e.to_string())?;
+        }
+        if !column_exists("articles", "extracted_content")? {
             conn.execute(
                 "ALTER TABLE articles ADD COLUMN extracted_content TEXT DEFAULT ''",
                 [],
             )
             .map_err(|e| e.to_string())?;
         }
+
+        // 列表/筛选/计数常用索引
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_articles_feed_pub ON articles(feed_id, published_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_articles_read ON articles(is_read);
+             CREATE INDEX IF NOT EXISTS idx_articles_starred ON articles(is_starred);
+             CREATE TABLE IF NOT EXISTS reading_progress(
+                article_id INTEGER PRIMARY KEY,
+                scroll_ratio REAL NOT NULL DEFAULT 0,
+                updated_at TEXT DEFAULT '',
+                FOREIGN KEY(article_id) REFERENCES articles(id) ON DELETE CASCADE);",
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 清理历史遗留的孤儿文章（此前未启用外键，取消订阅可能残留文章）
+        conn.execute(
+            "DELETE FROM articles WHERE feed_id NOT IN (SELECT id FROM feeds)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 全文搜索（标题 / 摘要 / 正文 / 提取正文），trigram 分词适配中文子串检索
+        let has_fts: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM sqlite_master WHERE type='table' AND name='articles_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS articles_fts USING fts5(
+                title, summary, content, extracted_content,
+                content='articles', content_rowid='id', tokenize='trigram');
+             CREATE TRIGGER IF NOT EXISTS articles_fts_ai AFTER INSERT ON articles BEGIN
+                INSERT INTO articles_fts(rowid, title, summary, content, extracted_content)
+                VALUES (new.id, new.title, new.summary, new.content, new.extracted_content);
+             END;
+             CREATE TRIGGER IF NOT EXISTS articles_fts_ad AFTER DELETE ON articles BEGIN
+                INSERT INTO articles_fts(articles_fts, rowid, title, summary, content, extracted_content)
+                VALUES ('delete', old.id, old.title, old.summary, old.content, old.extracted_content);
+             END;
+             CREATE TRIGGER IF NOT EXISTS articles_fts_au AFTER UPDATE OF title, summary, content, extracted_content ON articles BEGIN
+                INSERT INTO articles_fts(articles_fts, rowid, title, summary, content, extracted_content)
+                VALUES ('delete', old.id, old.title, old.summary, old.content, old.extracted_content);
+                INSERT INTO articles_fts(rowid, title, summary, content, extracted_content)
+                VALUES (new.id, new.title, new.summary, new.content, new.extracted_content);
+             END;",
+        )
+        .map_err(|e| e.to_string())?;
+        if has_fts == 0 {
+            // 首次建表：为已有文章回填索引
+            conn.execute("INSERT INTO articles_fts(articles_fts) VALUES('rebuild')", [])
+                .map_err(|e| e.to_string())?;
+        }
+
         conn.execute(
             "INSERT INTO groups(name, sort_order, is_default) SELECT '默认分组', -1, 1
              WHERE NOT EXISTS(SELECT 1 FROM groups WHERE is_default=1)",
@@ -214,7 +286,7 @@ impl Db {
     pub fn get_groups(&self) -> Result<Vec<Group>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, name, sort_order, is_default, use_proxy FROM groups ORDER BY sort_order, id")
+            .prepare("SELECT id, name, sort_order, is_default, use_proxy, pinned FROM groups ORDER BY pinned DESC, sort_order, id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
@@ -224,6 +296,7 @@ impl Db {
                     sort_order: r.get(2)?,
                     is_default: r.get::<_, i64>(3)? != 0,
                     use_proxy: r.get::<_, i64>(4)? != 0,
+                    pinned: r.get::<_, i64>(5)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -257,6 +330,32 @@ impl Db {
         Ok(())
     }
 
+    pub fn set_group_pinned(&self, id: i64, pinned: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE groups SET pinned=?1 WHERE id=?2",
+            params![pinned as i64, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn reorder_groups(&self, ids: &[i64]) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE groups SET sort_order=?1 WHERE id=?2")
+                .map_err(|e| e.to_string())?;
+            for (i, id) in ids.iter().enumerate() {
+                stmt.execute(params![i as i64, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn delete_group(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute_batch(&format!(
@@ -272,7 +371,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
             .prepare(
-                "SELECT id, group_id, title, url, site_url, description, last_updated, notify, use_proxy FROM feeds ORDER BY id",
+                "SELECT id, group_id, title, url, site_url, description, last_updated, notify, use_proxy FROM feeds ORDER BY sort_order, id",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -304,8 +403,8 @@ impl Db {
     pub fn add_feed(&self, f: &Feed) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO feeds(group_id, title, url, site_url, description, last_updated, notify, use_proxy)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            "INSERT INTO feeds(group_id, title, url, site_url, description, last_updated, notify, use_proxy, sort_order)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,(SELECT COALESCE(MAX(sort_order),0)+1 FROM feeds))",
             params![
                 f.group_id,
                 f.title,
@@ -360,6 +459,22 @@ impl Db {
         Ok(())
     }
 
+    pub fn reorder_feeds(&self, ids: &[i64]) -> Result<(), String> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        {
+            let mut stmt = tx
+                .prepare("UPDATE feeds SET sort_order=?1 WHERE id=?2")
+                .map_err(|e| e.to_string())?;
+            for (i, id) in ids.iter().enumerate() {
+                stmt.execute(params![i as i64, id])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn set_feed_proxy(&self, id: i64, enabled: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -371,50 +486,98 @@ impl Db {
     }
 
     pub fn get_feed(&self, id: i64) -> Result<Option<Feed>, String> {
-        Ok(self.get_feeds()?.into_iter().find(|f| f.id == id))
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, url, site_url, description, last_updated, notify, use_proxy FROM feeds WHERE id=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row(params![id], |r| {
+            Ok(Feed {
+                id: r.get(0)?,
+                group_id: r.get(1)?,
+                title: r.get(2)?,
+                url: r.get(3)?,
+                site_url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                description: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                last_updated: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                notify: r.get::<_, i64>(7)? != 0,
+                use_proxy: r.get::<_, i64>(8)? != 0,
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())
     }
 
     // ---------- articles ----------
 
+    /// 查询文章列表（不返回正文/提取正文，避免大字段随列表反复传输）。
     pub fn get_articles(
         &self,
         scope: &ArticleScope,
         search: &str,
+        unread_only: bool,
+        sort: &str,
         limit: i64,
-    ) -> Result<Vec<Article>, String> {
+        offset: i64,
+    ) -> Result<ArticlePage, String> {
         let conn = self.conn.lock().unwrap();
-        let mut where_clauses: Vec<String> = vec!["1=1".into()];
+        let mut base_clauses: Vec<String> = vec!["1=1".into()];
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         match scope.kind.as_str() {
-            "feed" => {
-                where_clauses.push(format!("a.feed_id={}", scope.id));
-            }
-            "group" => {
-                where_clauses.push(format!(
-                    "a.feed_id IN (SELECT id FROM feeds WHERE group_id={})",
-                    scope.id
-                ));
-            }
-            "unread" => where_clauses.push("a.is_read=0".into()),
-            "starred" => where_clauses.push("a.is_starred=1".into()),
+            "feed" => base_clauses.push(format!("a.feed_id={}", scope.id)),
+            "group" => base_clauses.push(format!(
+                "a.feed_id IN (SELECT id FROM feeds WHERE group_id={})",
+                scope.id
+            )),
+            "unread" => base_clauses.push("a.is_read=0".into()),
+            "starred" => base_clauses.push("a.is_starred=1".into()),
             _ => {}
         }
         let s = search.trim();
         if !s.is_empty() {
-            let idx = args.len() + 1;
-            where_clauses.push(format!("(a.title LIKE ?{idx} OR a.summary LIKE ?{idx})"));
-            args.push(Box::new(format!("%{s}%")));
+            if s.chars().count() >= 3 {
+                args.push(Box::new(format!("\"{}\"", s.replace('"', "\"\""))));
+                base_clauses.push(format!(
+                    "a.id IN (SELECT rowid FROM articles_fts WHERE articles_fts MATCH ?{})",
+                    args.len()
+                ));
+            } else {
+                // trigram 分词要求至少 3 个字符；短查询回退 LIKE 全字段匹配
+                let mut parts = Vec::new();
+                for col in ["a.title", "a.summary", "a.content", "a.extracted_content"] {
+                    args.push(Box::new(format!("%{s}%")));
+                    parts.push(format!("{col} LIKE ?{}", args.len()));
+                }
+                base_clauses.push(format!("({})", parts.join(" OR ")));
+            }
         }
+        let base_where = base_clauses.join(" AND ");
+        let count_sql = format!("SELECT COUNT(1) FROM articles a WHERE {base_where}");
+        let params_ref: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
+        let total_all: i64 = conn
+            .query_row(&count_sql, params_ref.as_slice(), |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let unread_where = if unread_only {
+            format!("{base_where} AND a.is_read=0")
+        } else {
+            base_where.clone()
+        };
+        let total_sql = format!("SELECT COUNT(1) FROM articles a WHERE {unread_where}");
+        let total: i64 = conn
+            .query_row(&total_sql, params_ref.as_slice(), |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        let dir = if sort.eq_ignore_ascii_case("asc") { "ASC" } else { "DESC" };
         let sql = format!(
-            "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, a.content, a.extracted_content,
-                    a.author, a.url, a.published_at, a.is_read, a.is_starred
-             FROM articles a LEFT JOIN feeds f ON f.id=a.feed_id
-             WHERE {}
-             ORDER BY a.published_at DESC LIMIT {limit}",
-            where_clauses.join(" AND ")
+            "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, '', '',
+                    a.author, a.url, a.published_at, a.is_read, a.is_starred, COALESCE(p.scroll_ratio, 0)
+             FROM articles a
+             LEFT JOIN feeds f ON f.id=a.feed_id
+             LEFT JOIN reading_progress p ON p.article_id=a.id
+             WHERE {unread_where}
+             ORDER BY a.published_at {dir}, a.id {dir} LIMIT {limit} OFFSET {offset}"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-        let params_ref: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let rows = stmt
             .query_map(params_ref.as_slice(), |r| {
                 Ok(Article {
@@ -425,21 +588,68 @@ impl Db {
                     title: r.get(4)?,
                     summary: r.get(5)?,
                     content: r.get(6)?,
-                    extracted_content: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    extracted_content: r.get(7)?,
                     author: r.get(8)?,
                     url: r.get(9)?,
                     published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     is_read: r.get::<_, i64>(11)? != 0,
                     is_starred: r.get::<_, i64>(12)? != 0,
+                    reading_progress: r.get::<_, Option<f64>>(13)?.unwrap_or(0.0),
                 })
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        let items = rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?;
+        Ok(ArticlePage {
+            items,
+            total,
+            total_all,
+        })
     }
 
     pub fn get_article(&self, id: i64) -> Result<Option<Article>, String> {
-        let all = self.get_articles(&ArticleScope { kind: "all".into(), id: 0 }, "", 1_000_000)?;
-        Ok(all.into_iter().find(|a| a.id == id))
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, a.content, a.extracted_content,
+                        a.author, a.url, a.published_at, a.is_read, a.is_starred, COALESCE(p.scroll_ratio, 0)
+                 FROM articles a
+                 LEFT JOIN feeds f ON f.id=a.feed_id
+                 LEFT JOIN reading_progress p ON p.article_id=a.id
+                 WHERE a.id=?1",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row(params![id], |r| {
+            Ok(Article {
+                id: r.get(0)?,
+                feed_id: r.get(1)?,
+                feed_title: r.get(2)?,
+                guid: r.get(3)?,
+                title: r.get(4)?,
+                summary: r.get(5)?,
+                content: r.get(6)?,
+                extracted_content: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                author: r.get(8)?,
+                url: r.get(9)?,
+                published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                is_read: r.get::<_, i64>(11)? != 0,
+                is_starred: r.get::<_, i64>(12)? != 0,
+                reading_progress: r.get::<_, Option<f64>>(13)?.unwrap_or(0.0),
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_reading_progress(&self, article_id: i64, ratio: f64) -> Result<(), String> {
+        let ratio = ratio.clamp(0.0, 1.0);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO reading_progress(article_id, scroll_ratio, updated_at) VALUES(?1,?2,?3)
+             ON CONFLICT(article_id) DO UPDATE SET scroll_ratio=excluded.scroll_ratio, updated_at=excluded.updated_at",
+            params![article_id, ratio, now_iso()],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn update_article_extracted_content(&self, id: i64, content: &str) -> Result<(), String> {
@@ -461,6 +671,15 @@ impl Db {
         // items: (guid, title, summary, content, author, url, published)
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut existing: HashSet<String> = {
+            let mut stmt = tx
+                .prepare("SELECT guid FROM articles WHERE feed_id=?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![feed_id], |r| r.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
         let mut added: i64 = 0;
         {
             let mut stmt = tx
@@ -474,18 +693,11 @@ impl Db {
                 )
                 .map_err(|e| e.to_string())?;
             for (guid, title, summary, content, author, link, published) in items {
-                let before: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(1) FROM articles WHERE feed_id=?1 AND guid=?2",
-                        params![feed_id, guid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(0);
-                stmt.execute(params![feed_id, guid, title, summary, content, author, link, published])
-                    .map_err(|e| e.to_string())?;
-                if before == 0 {
+                if existing.insert(guid.clone()) {
                     added += 1;
                 }
+                stmt.execute(params![feed_id, guid, title, summary, content, author, link, published])
+                    .map_err(|e| e.to_string())?;
             }
         }
         tx.commit().map_err(|e| e.to_string())?;

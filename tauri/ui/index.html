@@ -13,7 +13,7 @@
     <div id="toolbar-spacer" data-tauri-drag-region></div>
     <div class="mode-seg" id="mode-seg">
       <button id="chip-web" title="网页视图（全局生效，重启后保留）">网页</button>
-      <button id="chip-text" title="文本视图（全局生效，重启后保留）">文本</button>
+      <button id="chip-text" title="纯净视图：正文提取（全局生效，重启后保留）">纯净</button>
     </div>
     <button class="tool-btn" id="btn-opml" title="导入 / 导出 OPML">导入 / 导出</button>
     <button class="icon-btn" id="btn-settings" title="设置"></button>
@@ -39,7 +39,10 @@
 
     <section id="list-pane">
       <div id="list-header">
-        <div id="list-title">全部文章</div>
+        <div id="list-head-row">
+          <div id="list-title">全部文章</div>
+          <button class="sort-btn" id="btn-sort" title="切换文章排序（最新在前 / 最早在前）">最新 ↓</button>
+        </div>
         <div id="search-box">
           <span id="search-icon"></span>
           <input id="search-input" type="text" placeholder="搜索文章…" />
@@ -62,7 +65,7 @@
           <button class="icon-btn" id="btn-read" title="已读/未读"></button>
           <button class="icon-btn" id="btn-open-web" title="在浏览器中打开原文"></button>
           <button class="icon-btn" id="btn-copy" title="复制链接"></button>
-          <button class="icon-btn" id="btn-retry" title="刷新：网页视图重载页面，文章视图重新提取全文"></button>
+          <button class="icon-btn" id="btn-retry" title="刷新：网页视图重载页面，纯净视图重新提取全文"></button>
           <button class="float-toggle" id="btn-web-full" title="专注阅读">专注阅读</button>
           <button class="float-toggle on" id="btn-hide-float" title="隐藏浮框">隐藏浮框</button>
           <div class="action-sep" id="adblock-sep" style="display:none"></div>

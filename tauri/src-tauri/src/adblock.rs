@@ -102,7 +102,29 @@ async fn download(path: &PathBuf, url: &str, proxy_enabled: bool, proxy_address:
     Ok(())
 }
 
-/// 启动/设置变更时调用：规则缺失或过期则后台下载，然后解析重建引擎。
+fn modified_time(p: &PathBuf) -> Option<SystemTime> {
+    std::fs::metadata(p).ok()?.modified().ok()
+}
+
+/// 编译缓存是否可用：缓存存在且不早于任何已存在的规则文件（至少有一个规则文件）。
+fn cache_is_valid(cache: &PathBuf, rules: &[&PathBuf]) -> bool {
+    let Some(cache_time) = modified_time(cache) else {
+        return false;
+    };
+    let mut has_rule = false;
+    for p in rules {
+        if let Some(t) = modified_time(p) {
+            has_rule = true;
+            if cache_time < t {
+                return false;
+            }
+        }
+    }
+    has_rule
+}
+
+/// 启动/设置变更时调用：规则缺失或过期则后台尝试下载（失败沿用本地已有规则），
+/// 构建引擎并写入编译缓存供下次启动快速反序列化加载。
 pub async fn init(proxy_enabled: bool, proxy_address: String) {
     let d = dir();
     if std::fs::create_dir_all(&d).is_err() {
@@ -110,15 +132,29 @@ pub async fn init(proxy_enabled: bool, proxy_address: String) {
     }
     let g = d.join("easylist.txt");
     let c = d.join("easylistchina.txt");
-    if needs_file(&g) && download(&g, LIST_URL_GLOBAL, proxy_enabled, &proxy_address).await.is_err() {
-        return;
+    if needs_file(&g) {
+        let _ = download(&g, LIST_URL_GLOBAL, proxy_enabled, &proxy_address).await;
     }
-    if needs_file(&c) && download(&c, LIST_URL_CHINA, proxy_enabled, &proxy_address).await.is_err() {
-        return;
+    if needs_file(&c) {
+        let _ = download(&c, LIST_URL_CHINA, proxy_enabled, &proxy_address).await;
+    }
+    let cache = d.join("engine.cache");
+    if cache_is_valid(&cache, &[&g, &c]) {
+        if let Ok(bytes) = std::fs::read(&cache) {
+            let mut engine = Engine::default();
+            if engine.deserialize(&bytes).is_ok() {
+                if let Ok(mut slot) = ENGINE.lock() {
+                    *slot = Some(engine);
+                }
+                return;
+            }
+        }
     }
     let mut rules = Vec::new();
+    let mut has_rule_file = false;
     for p in [&g, &c] {
         if let Ok(text) = std::fs::read_to_string(p) {
+            has_rule_file = true;
             for line in text.lines() {
                 let t = line.trim();
                 // 注释行（!）与元数据行（[Adblock Plus …]）剔除，避免解析成空规则
@@ -129,10 +165,16 @@ pub async fn init(proxy_enabled: bool, proxy_address: String) {
             }
         }
     }
-    if rules.is_empty() {
+    if rules.is_empty() && !has_rule_file {
         return;
     }
     let engine = Engine::from_rules(&rules, adblock::lists::ParseOptions::default());
+    if let Ok(bytes) = engine.serialize() {
+        let tmp = cache.with_extension("cache.tmp");
+        if std::fs::write(&tmp, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp, &cache);
+        }
+    }
     if let Ok(mut slot) = ENGINE.lock() {
         *slot = Some(engine);
     }

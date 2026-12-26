@@ -1,6 +1,7 @@
 use std::io::Cursor;
 use std::time::Duration;
 
+use regex::Regex;
 use scraper::{Html, Selector};
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -204,8 +205,61 @@ pub fn discover_feed_links(html: &str, base_url: &str) -> Vec<String> {
             }
         }
     }
-    result.truncate(3);
+    result.truncate(6);
     result
+}
+
+fn html_title(html: &str) -> String {
+    let doc = Html::parse_document(html);
+    if let Ok(sel) = Selector::parse("title") {
+        if let Some(el) = doc.select(&sel).next() {
+            let t = el.text().collect::<String>();
+            let re = Regex::new(r"\s+").unwrap();
+            return re.replace_all(&t, " ").trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// 抓取网页并发现其下的多个订阅源候选（按发现顺序去重）。
+/// 返回（页面标题, [(解析结果, 实际 Feed URL, 站点 URL)]）。
+/// 输入本身是直接 RSS/Atom 链接时只返回一个候选且页面标题为空。
+pub async fn discover_web_feeds(
+    client: &reqwest::Client,
+    raw_url: &str,
+) -> Result<(String, Vec<(ParsedFeedData, String, String)>), String> {
+    let mut url = raw_url.trim().to_string();
+    if !url.to_lowercase().starts_with("http://") && !url.to_lowercase().starts_with("https://") {
+        url = format!("https://{url}");
+    }
+    let (content, ct, final_url) = get_text(client, &url).await?;
+    if let Ok(parsed) = parse_feed_bytes(&content) {
+        if looks_like_feed(&ct, &content) {
+            return Ok((String::new(), vec![(parsed, final_url.clone(), final_url)]));
+        }
+    }
+    let page_title = html_title(&content);
+    let mut out: Vec<(ParsedFeedData, String, String)> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for link in discover_feed_links(&content, &final_url) {
+        if seen.iter().any(|u| u == &link) {
+            continue;
+        }
+        seen.push(link.clone());
+        if let Ok((c2, ct2, u2)) = get_text(client, &link).await {
+            if let Ok(p2) = parse_feed_bytes(&c2) {
+                if looks_like_feed(&ct2, &c2) {
+                    if !out.iter().any(|(_, u, _)| u == &u2) {
+                        out.push((p2, u2, final_url.clone()));
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("该地址不是有效的 RSS/Atom 订阅源，也未能在页面中发现订阅链接。".into());
+    }
+    Ok((page_title, out))
 }
 
 /// 抓取并解析。URL 是网页时自动发现订阅源。返回（Feed 数据, 实际 Feed URL, 站点 URL）。

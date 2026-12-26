@@ -26,6 +26,15 @@ pub struct AppSettings {
     pub sidebar_hotkey: String,
     /// 专注阅读（隐藏侧栏与文章列表）快捷键（如 Ctrl+L、F3；空 = 未设置）。
     pub web_full_hotkey: String,
+    /// 上一篇文章 / 下一篇文章快捷键。
+    pub prev_article_hotkey: String,
+    pub next_article_hotkey: String,
+    /// 文章列表排序：desc = 最新在前，asc = 最早在前。
+    pub article_sort: String,
+    /// 滚动到文章底部附近时自动标为已读（默认关闭）。
+    pub mark_read_on_scroll: bool,
+    /// 网页视图深色模式（跟随应用深色主题自动启用）。
+    pub web_dark_mode: bool,
     /// 窗口位置记忆（None = 首次启动交给系统居中）。
     pub window_left: Option<f64>,
     pub window_top: Option<f64>,
@@ -60,6 +69,11 @@ impl Default for AppSettings {
             reader_web_mode: true,
             sidebar_hotkey: "Ctrl+B".into(),
             web_full_hotkey: "Ctrl+L".into(),
+            prev_article_hotkey: "Alt+ArrowUp".into(),
+            next_article_hotkey: "Alt+ArrowDown".into(),
+            article_sort: "desc".into(),
+            mark_read_on_scroll: false,
+            web_dark_mode: true,
             window_left: None,
             window_top: None,
             window_width: 1200.0,
@@ -86,13 +100,25 @@ pub fn load() -> AppSettings {
     AppSettings::default()
 }
 
+use std::sync::Mutex;
+
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// 原子写入设置文件：先写临时文件再重命名，避免并发写/中途退出留下半截 JSON。
 pub fn save(settings: &AppSettings) -> Result<(), String> {
+    let _guard = SAVE_LOCK.lock().map_err(|e| e.to_string())?;
     let path = settings_path();
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| e.to_string())
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -120,6 +146,11 @@ mod tests {
         assert!(s.reader_web_mode);
         assert_eq!(s.sidebar_hotkey, "Ctrl+B");
         assert_eq!(s.web_full_hotkey, "Ctrl+L");
+        assert_eq!(s.prev_article_hotkey, "Alt+ArrowUp");
+        assert_eq!(s.next_article_hotkey, "Alt+ArrowDown");
+        assert_eq!(s.article_sort, "desc");
+        assert!(!s.mark_read_on_scroll);
+        assert!(s.web_dark_mode);
         assert!(s.window_left.is_none() && s.window_top.is_none());
         assert_eq!(s.window_width, 1200.0);
         assert_eq!(s.window_height, 780.0);
@@ -156,6 +187,11 @@ mod tests {
             reader_web_mode: false,
             sidebar_hotkey: "Alt+Q".into(),
             web_full_hotkey: "Alt+L".into(),
+            prev_article_hotkey: "Alt+ArrowLeft".into(),
+            next_article_hotkey: "Alt+ArrowRight".into(),
+            article_sort: "asc".into(),
+            mark_read_on_scroll: true,
+            web_dark_mode: false,
             window_left: Some(12.5),
             window_top: Some(48.0),
             window_width: 1440.0,

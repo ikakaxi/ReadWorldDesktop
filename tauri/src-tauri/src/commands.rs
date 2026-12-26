@@ -40,7 +40,7 @@ pub fn update_tray_tooltip(app: &tauri::AppHandle, state: &AppState) {
 }
 
 pub struct AppState {
-    pub db: Db,
+    pub db: Arc<Db>,
     pub settings: Mutex<AppSettings>,
     pub cancel: Arc<AtomicBool>,
     pub refreshing: AtomicBool,
@@ -49,7 +49,7 @@ pub struct AppState {
 impl AppState {
     pub fn new() -> Result<Self, String> {
         Ok(AppState {
-            db: Db::open()?,
+            db: Arc::new(Db::open()?),
             settings: Mutex::new(settings::load()),
             cancel: Arc::new(AtomicBool::new(false)),
             refreshing: AtomicBool::new(false),
@@ -180,8 +180,19 @@ pub fn get_articles(
     state: tauri::State<AppState>,
     scope: db::ArticleScope,
     search: String,
-) -> Result<Vec<db::Article>, String> {
-    state.db.get_articles(&scope, &search, 1000)
+    unread_only: bool,
+    sort: String,
+    limit: i64,
+    offset: i64,
+) -> Result<db::ArticlePage, String> {
+    state.db.get_articles(
+        &scope,
+        &search,
+        unread_only,
+        &sort,
+        limit.clamp(1, 200),
+        offset.max(0),
+    )
 }
 
 #[tauri::command]
@@ -228,46 +239,99 @@ pub async fn add_feed(
 ) -> Result<i64, String> {
     let use_proxy = state.group_proxy_enabled(group_id);
     let client = state.client_with_proxy(use_proxy)?;
-    let (parsed, feed_url, site_url) = net::fetch_feed(&client, &url).await?;
-    if state.db.feed_url_exists(&feed_url)? {
+    let (page_title, candidates) = net::discover_web_feeds(&client, &url).await?;
+    let multi = candidates.len() > 1;
+    let mut fresh: Vec<(net::ParsedFeedData, String, String)> = Vec::new();
+    for cand in candidates {
+        if state.db.feed_url_exists(&cand.1)? || fresh.iter().any(|c| c.1 == cand.1) {
+            continue;
+        }
+        fresh.push(cand);
+    }
+    if fresh.is_empty() {
         return Err("该订阅源已存在。".into());
     }
-    let custom = custom_name.unwrap_or_default();
-    let feed = db::Feed {
-        id: 0,
-        group_id,
-        title: if !custom.is_empty() {
-            custom
-        } else if parsed.title.is_empty() {
-            url.clone()
-        } else {
-            parsed.title
-        },
-        url: feed_url,
-        site_url,
-        description: parsed.description,
-        last_updated: String::new(),
-        notify: true,
-        use_proxy: false,
+    let items_of = |parsed: &net::ParsedFeedData| {
+        parsed
+            .items
+            .iter()
+            .map(|it| {
+                (
+                    it.guid.clone(),
+                    it.title.clone(),
+                    extract::to_plain_text(&it.summary, 220),
+                    it.content.clone(),
+                    it.author.clone(),
+                    it.link.clone(),
+                    it.published.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
     };
-    let new_id = state.db.add_feed(&feed)?;
-    let items: Vec<(String, String, String, String, String, String, String)> = parsed
-        .items
-        .iter()
-        .map(|it| {
-            (
-                it.guid.clone(),
-                it.title.clone(),
-                extract::to_plain_text(&it.summary, 220),
-                it.content.clone(),
-                it.author.clone(),
-                it.link.clone(),
-                it.published.clone(),
-            )
-        })
-        .collect();
-    state.db.upsert_articles(new_id, &items)?;
-    Ok(new_id)
+    let custom = custom_name.unwrap_or_default();
+    if !multi {
+        // 单个订阅源：保持原有行为
+        let (parsed, feed_url, site_url) = fresh.into_iter().next().unwrap();
+        let feed = db::Feed {
+            id: 0,
+            group_id,
+            title: if !custom.is_empty() {
+                custom
+            } else if parsed.title.trim().is_empty() {
+                url.clone()
+            } else {
+                parsed.title.clone()
+            },
+            url: feed_url,
+            site_url,
+            description: parsed.description.clone(),
+            last_updated: String::new(),
+            notify: true,
+            use_proxy: false,
+        };
+        let new_id = state.db.add_feed(&feed)?;
+        state.db.upsert_articles(new_id, &items_of(&parsed))?;
+        return Ok(1);
+    }
+    // 网页发现多个订阅源：自动建立站点分组（类似分组显示），子项作为该分组下的订阅源
+    let site_name = if !custom.trim().is_empty() {
+        custom.trim().to_string()
+    } else if !page_title.trim().is_empty() {
+        page_title.trim().to_string()
+    } else {
+        url::Url::parse(&url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| url.clone())
+    };
+    let groups = state.db.get_groups()?;
+    let gid = match groups.iter().find(|g| g.name.eq_ignore_ascii_case(&site_name)) {
+        Some(g) => g.id,
+        None => state.db.add_group(&site_name)?,
+    };
+    let mut added = 0i64;
+    for (parsed, feed_url, site_url) in fresh {
+        let title = if parsed.title.trim().is_empty() {
+            feed_url.clone()
+        } else {
+            parsed.title.clone()
+        };
+        let feed = db::Feed {
+            id: 0,
+            group_id: Some(gid),
+            title,
+            url: feed_url,
+            site_url,
+            description: parsed.description.clone(),
+            last_updated: String::new(),
+            notify: true,
+            use_proxy: false,
+        };
+        let new_id = state.db.add_feed(&feed)?;
+        state.db.upsert_articles(new_id, &items_of(&parsed))?;
+        added += 1;
+    }
+    Ok(added)
 }
 
 #[tauri::command]
@@ -288,6 +352,7 @@ pub fn add_group(state: tauri::State<AppState>, name: String) -> Result<db::Grou
         sort_order: id,
         is_default: false,
         use_proxy: false,
+        pinned: false,
     })
 }
 
@@ -330,10 +395,25 @@ pub fn set_group_proxy(state: tauri::State<AppState>, id: i64, enabled: bool) ->
     state.db.set_group_proxy(id, enabled)
 }
 
+#[tauri::command]
+pub fn set_group_pinned(state: tauri::State<AppState>, id: i64, pinned: bool) -> Result<(), String> {
+    state.db.set_group_pinned(id, pinned)
+}
+
+#[tauri::command]
+pub fn reorder_groups(state: tauri::State<AppState>, ids: Vec<i64>) -> Result<(), String> {
+    state.db.reorder_groups(&ids)
+}
+
+#[tauri::command]
+pub fn reorder_feeds(state: tauri::State<AppState>, ids: Vec<i64>) -> Result<(), String> {
+    state.db.reorder_feeds(&ids)
+}
+
 // ---------- 刷新 ----------
 
 async fn fetch_and_store(
-    state: &AppState,
+    db: &Db,
     client: &reqwest::Client,
     feed: &db::Feed,
 ) -> Result<i64, String> {
@@ -353,21 +433,14 @@ async fn fetch_and_store(
             )
         })
         .collect();
-    let added = state.db.upsert_articles(feed.id, &items)?;
+    let added = db.upsert_articles(feed.id, &items)?;
     let mut f = feed.clone();
     f.last_updated = db::now_iso();
     if f.site_url.is_empty() {
         f.site_url = site_url;
     }
-    state.db.update_feed_meta(&f)?;
+    db.update_feed_meta(&f)?;
     Ok(added)
-}
-
-fn check_cancel(state: &AppState) -> Result<(), String> {
-    if state.cancel.load(Ordering::Relaxed) {
-        return Err("__cancelled__".into());
-    }
-    Ok(())
 }
 
 fn begin_refresh(state: &AppState) -> Result<(), String> {
@@ -393,7 +466,7 @@ pub async fn refresh_feed(
     let client = state.client_with_proxy(state.feed_uses_proxy(&feed))?;
     let result = async {
         emit_status(&app, &format!("正在刷新订阅源：{}…", feed.title));
-        let added = fetch_and_store(&state, &client, &feed).await?;
+        let added = fetch_and_store(&state.db, &client, &feed).await?;
         emit_status(
             &app,
             &format!("刷新完成：{} 新增 {added} 篇", feed.title),
@@ -405,6 +478,106 @@ pub async fn refresh_feed(
     end_refresh(&state);
     let _ = app.emit("refresh-end", ());
     result
+}
+
+/// 并发刷新一批订阅源（最多 4 路），返回（新增总数, 失败订阅源标题）。
+async fn refresh_feeds_batch(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    feeds: Vec<db::Feed>,
+    label: &str,
+) -> Result<(i64, Vec<String>), String> {
+    let total = feeds.len();
+    if total == 0 {
+        return Ok((0, Vec::new()));
+    }
+    let db = state.db.clone();
+    let cancel = state.cancel.clone();
+    let mut clients: [Option<reqwest::Client>; 2] = [None, None];
+    let mut plans: Vec<(db::Feed, reqwest::Client)> = Vec::with_capacity(total);
+    for feed in feeds {
+        let use_proxy = state.feed_uses_proxy(&feed);
+        let client = cached_client(state, use_proxy, &mut clients)?;
+        plans.push((feed, client));
+    }
+    let mut iter = plans.into_iter();
+    let mut js: tokio::task::JoinSet<(db::Feed, Result<i64, String>)> =
+        tokio::task::JoinSet::new();
+    for _ in 0..4.min(total) {
+        if let Some((feed, client)) = iter.next() {
+            let db = db.clone();
+            js.spawn(async move {
+                let r = fetch_and_store(&db, &client, &feed).await;
+                (feed, r)
+            });
+        }
+    }
+    let mut done = 0usize;
+    let mut new_total = 0i64;
+    let mut failed: Vec<String> = Vec::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
+    let mut cancelled = false;
+    while done < total {
+        tokio::select! {
+            res = js.join_next() => {
+                match res {
+                    Some(Ok((feed, Ok(n)))) => {
+                        new_total += n;
+                        let _ = app.emit("status", format!("已刷新 {}/{}：{}", done + 1, total, feed.title));
+                    }
+                    Some(Ok((feed, Err(_)))) => {
+                        let _ = app.emit("status", format!("刷新失败 {}/{}：{}", done + 1, total, feed.title));
+                        failed.push(feed.title);
+                    }
+                    Some(Err(_)) => {}
+                    None => break,
+                }
+                done += 1;
+                let _ = app.emit(
+                    "refresh-progress",
+                    Progress {
+                        done,
+                        total,
+                        message: format!("正在刷新：{label}（{done}/{total}）"),
+                    },
+                );
+                if let Some((feed, client)) = iter.next() {
+                    let db = db.clone();
+                    js.spawn(async move {
+                        let r = fetch_and_store(&db, &client, &feed).await;
+                        (feed, r)
+                    });
+                }
+            }
+            _ = tick.tick() => {
+                if cancel.load(Ordering::SeqCst) {
+                    let _ = app.emit("status", "正在取消刷新…");
+                    js.abort_all();
+                    while js.join_next().await.is_some() {}
+                    cancelled = true;
+                    break;
+                }
+            }
+        }
+    }
+    if cancelled {
+        return Err("__cancelled__".into());
+    }
+    Ok((new_total, failed))
+}
+
+fn refresh_done_message(prefix: &str, new_total: i64, failed: &[String]) -> String {
+    let mut msg = format!("{prefix} 新增 {new_total} 篇文章");
+    if !failed.is_empty() {
+        let shown: Vec<String> = failed.iter().take(3).cloned().collect();
+        let more = if failed.len() > 3 {
+            format!(" 等 {} 个", failed.len())
+        } else {
+            String::new()
+        };
+        msg.push_str(&format!("；{} 个订阅源刷新失败：{}{}", failed.len(), shown.join("、"), more));
+    }
+    msg
 }
 
 #[tauri::command]
@@ -428,34 +601,16 @@ pub async fn refresh_group(
             .into_iter()
             .filter(|f| f.group_id == Some(group_id) || (f.group_id.is_none() && group_id == default_id))
             .collect();
-        let total = feeds.len();
         let group_name = groups
             .iter()
             .find(|g| g.id == group_id)
             .map(|g| g.name.clone())
             .unwrap_or_default();
-        let mut new_total: i64 = 0;
-        let mut clients: [Option<reqwest::Client>; 2] = [None, None];
-        for (i, feed) in feeds.iter().enumerate() {
-            check_cancel(&state)?;
-            emit_status(&app, &format!("正在刷新分组 {group_name} {}/{}：{}…", i + 1, total, feed.title));
-            let _ = app.emit(
-                "refresh-progress",
-                Progress {
-                    done: i,
-                    total,
-                    message: format!("正在刷新 {}/{}：{}", i + 1, total, feed.title),
-                },
-            );
-            let client = cached_client(&state, state.feed_uses_proxy(feed), &mut clients)?;
-            match fetch_and_store(&state, &client, feed).await {
-                Ok(n) => new_total += n,
-                Err(_) => {} // 单个订阅源失败不影响整体
-            }
-        }
+        let (new_total, failed) =
+            refresh_feeds_batch(&app, &state, feeds, &format!("分组 {group_name}")).await?;
         emit_status(
             &app,
-            &format!("刷新完成：分组 {group_name} 新增 {new_total} 篇文章"),
+            &refresh_done_message(&format!("刷新完成：分组 {group_name}"), new_total, &failed),
         );
         let _ = app.emit("refresh-done", new_total);
         notify_new_articles(&app, &state, new_total);
@@ -473,27 +628,8 @@ pub async fn refresh_all(app: tauri::AppHandle, state: tauri::State<'_, AppState
     begin_refresh(&state)?;
     let result = async {
         let feeds = state.db.get_feeds()?;
-        let total = feeds.len();
-        let mut new_total: i64 = 0;
-        let mut clients: [Option<reqwest::Client>; 2] = [None, None];
-        for (i, feed) in feeds.iter().enumerate() {
-            check_cancel(&state)?;
-            emit_status(&app, &format!("正在刷新 {}/{}：{}…", i + 1, total, feed.title));
-            let _ = app.emit(
-                "refresh-progress",
-                Progress {
-                    done: i,
-                    total,
-                    message: format!("正在刷新 {}/{}：{}", i + 1, total, feed.title),
-                },
-            );
-            let client = cached_client(&state, state.feed_uses_proxy(feed), &mut clients)?;
-            match fetch_and_store(&state, &client, feed).await {
-                Ok(n) => new_total += n,
-                Err(_) => {}
-            }
-        }
-        emit_status(&app, &format!("刷新完成，共新增 {new_total} 篇文章"));
+        let (new_total, failed) = refresh_feeds_batch(&app, &state, feeds, "全部订阅源").await?;
+        emit_status(&app, &refresh_done_message("刷新完成", new_total, &failed));
         let _ = app.emit("refresh-done", new_total);
         notify_new_articles(&app, &state, new_total);
         update_tray_tooltip(&app, &state);
@@ -518,9 +654,7 @@ pub fn cancel_refresh(state: tauri::State<AppState>, app: tauri::AppHandle) -> R
 pub async fn fetch_article_full_text(
     state: tauri::State<'_, AppState>,
     article_id: i64,
-    force: bool,
 ) -> Result<String, String> {
-    let _ = force;
     let article = state
         .db
         .get_article(article_id)?
@@ -973,7 +1107,52 @@ pub fn get_settings(state: tauri::State<AppState>) -> Result<AppSettings, String
 }
 
 #[tauri::command]
-pub fn save_settings(state: tauri::State<'_, AppState>, new_settings: AppSettings) -> Result<(), String> {
+pub fn set_reading_progress(
+    state: tauri::State<AppState>,
+    article_id: i64,
+    ratio: f64,
+) -> Result<(), String> {
+    state.db.set_reading_progress(article_id, ratio)
+}
+
+/// 后台自动刷新调度：设置变更/启动时按间隔重建任务（间隔 <= 0 关闭）。
+pub static AUTO_REFRESH_HANDLE: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> =
+    Mutex::new(None);
+
+pub fn start_auto_refresh(app: &tauri::AppHandle) {
+    let mut guard = AUTO_REFRESH_HANDLE.lock().unwrap();
+    if let Some(old) = guard.take() {
+        old.abort();
+    }
+    let minutes = app
+        .state::<AppState>()
+        .settings
+        .lock()
+        .map(|s| s.refresh_interval_minutes)
+        .unwrap_or(0);
+    if minutes <= 0 {
+        return;
+    }
+    let app2 = app.clone();
+    let handle = tauri::async_runtime::spawn(async move {
+        let secs = (minutes as u64).saturating_mul(60).max(60);
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            let state = app2.state::<AppState>();
+            if !state.refreshing.load(Ordering::SeqCst) {
+                let _ = refresh_all(app2.clone(), state).await;
+            }
+        }
+    });
+    *guard = Some(handle);
+}
+
+#[tauri::command]
+pub fn save_settings(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    new_settings: AppSettings,
+) -> Result<(), String> {
     let old_ads = state.settings.lock().unwrap().block_ads;
     let new_ads = new_settings.block_ads;
     let new_proxy = (new_settings.proxy_enabled, new_settings.proxy_address.clone());
@@ -987,6 +1166,7 @@ pub fn save_settings(state: tauri::State<'_, AppState>, new_settings: AppSetting
             tauri::async_runtime::spawn(crate::adblock::init(pe, pa));
         }
     }
+    start_auto_refresh(&app);
     Ok(())
 }
 
@@ -1086,7 +1266,7 @@ pub fn spawn_delayed_hide(wv: tauri::Webview<tauri::Wry>) {
     });
 }
 
-/// 退出网页视图（选中订阅源/切回文本视图）：先清屏到空白，空白帧上屏后再收起。
+/// 退出网页视图（选中订阅源/切回纯净视图）：先清屏到空白，空白帧上屏后再收起。
 #[tauri::command]
 pub fn web_exit(app: tauri::AppHandle) -> Result<(), String> {
     let wv = get_web(&app)?;
@@ -1184,7 +1364,7 @@ pub async fn web_show(
     }
 }
 
-/// 隐藏网页视图（不销毁、不导航，弹窗/切回文本视图时用）。
+/// 隐藏网页视图（不销毁、不导航，弹窗/切回纯净视图时用）。
 #[tauri::command]
 pub fn web_hide(app: tauri::AppHandle) -> Result<(), String> {
     let wv = get_web(&app)?;
@@ -1217,27 +1397,30 @@ pub fn web_bounds(app: tauri::AppHandle, x: f64, y: f64, width: f64, height: f64
 
 /// 主界面转发来的滚轮量：部分环境把 WM_MOUSEWHEEL 投递给有焦点的主 webview，
 /// 而不是光标下的原生子 webview，网页区域就会滚不动；这里在子 webview 内执行 scrollBy 兜底。
-/// 顺带记录一行调用日志，便于确认滚轮事件究竟落在哪一层。
 #[tauri::command]
 pub fn web_scroll(app: tauri::AppHandle, dy: f64, dx: Option<f64>) -> Result<(), String> {
     if WEB_HIDDEN.load(Ordering::SeqCst) {
-        return Ok(()); // 弹窗/文本视图期间子 webview 已隐藏
+        return Ok(()); // 弹窗/纯净视图期间子 webview 已隐藏
     }
     let wv = get_web(&app)?;
     let dx = dx.unwrap_or(0.0);
     let js = format!("try{{window.scrollBy({dx},{dy})}}catch(e){{}}");
     wv.eval(&js).map_err(|e| e.to_string())?;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("debug-scroll.log")))
-            .unwrap_or_else(|| "debug-scroll.log".into()))
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "scroll dx={dx} dy={dy}");
+    Ok(())
+}
+
+/// 恢复网页视图滚动进度（0~1 比例）；由前端在页面加载完成后调用。
+#[tauri::command]
+pub fn web_scroll_restore(app: tauri::AppHandle, ratio: f64) -> Result<(), String> {
+    if WEB_HIDDEN.load(Ordering::SeqCst) {
+        return Ok(());
     }
+    let wv = get_web(&app)?;
+    let ratio = ratio.clamp(0.0, 1.0);
+    let js = format!(
+        "setTimeout(function(){{try{{var h=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);window.scrollTo(0,Math.round(h*{ratio})));}}catch(e){{}}}},60);"
+    );
+    wv.eval(&js).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -1277,7 +1460,7 @@ pub fn shield_popup(
     x: f64,
     y: f64,
 ) -> Result<(), String> {
-    use tauri::menu::{ContextMenu, Menu, MenuItem, PredefinedMenuItem};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     let err = |e: tauri::Error| e.to_string();
     // 菜单开着（点击穿透进来）或刚被点击关闭：视为"再点一次=关闭"，忽略本次弹出
     use std::sync::atomic::Ordering;
@@ -1290,7 +1473,7 @@ pub fn shield_popup(
         }
     }
     let win = app.get_window("main").ok_or("主窗口不存在")?;
-    let mut menu = Menu::new(&app).map_err(err)?;
+    let menu = Menu::new(&app).map_err(err)?;
     let toggle = MenuItem::with_id(
         &app,
         "rw-shield-toggle",
@@ -1398,6 +1581,7 @@ pub fn shield_popup(
     }
     #[cfg(not(windows))]
     {
+        use tauri::menu::ContextMenu as _;
         let _ = (x, y);
         menu.popup_at(win, tauri::LogicalPosition::new(x, y))
             .map_err(|e| e.to_string())

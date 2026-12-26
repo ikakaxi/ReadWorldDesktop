@@ -78,6 +78,88 @@ pub fn ensure_article_webview(app: &tauri::AppHandle, use_proxy: bool) -> Result
     Ok(())
 }
 
+/// 网页视图页面钩子：点击 http/https 链接/中键/新窗口一律交给系统浏览器打开；
+/// 同时向宿主回报滚动进度（供阅读进度记忆）。
+const PAGE_HOOK_JS: &str = r##"(function(){
+  try {
+    if (window.__rwPageHook) return;
+    window.__rwPageHook = true;
+    function post(obj) {
+      try { if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify(obj)); } catch (e) {}
+    }
+    function absUrl(a) {
+      try { return new URL(a.href, location.href).href; } catch (e) { return ''; }
+    }
+    function isHttp(u) { return /^https?:\/\//i.test(u); }
+    function openExternal(u) {
+      if (!u || !isHttp(u)) return false;
+      post({ type: 'rw-open-external', url: u });
+      return true;
+    }
+    document.addEventListener('click', function(e) {
+      var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+      if (!a) return;
+      var href = (a.getAttribute('href') || '').trim();
+      if (href === '' || href.charAt(0) === '#') return;
+      if (/^javascript:/i.test(href)) { e.preventDefault(); return; }
+      if (/^(mailto|tel):/i.test(href)) return;
+      if (openExternal(absUrl(a))) { e.preventDefault(); e.stopPropagation(); }
+    }, true);
+    document.addEventListener('auxclick', function(e) {
+      if (e.button !== 1) return;
+      var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+      if (!a) return;
+      if (openExternal(absUrl(a))) { e.preventDefault(); e.stopPropagation(); }
+    }, true);
+    try {
+      window.open = function(url) {
+        try {
+          var u = new URL(String(url), location.href).href;
+          if (isHttp(u)) post({ type: 'rw-open-external', url: u });
+        } catch (e) {}
+        return null;
+      };
+    } catch (e) {}
+    var lastPost = 0;
+    function reportScroll() {
+      var now = Date.now();
+      if (now - lastPost < 500) return;
+      lastPost = now;
+      try {
+        if (!/^https?:/i.test(location.protocol)) return;
+        var h = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        var ratio = h > 0 ? Math.min(1, Math.max(0, window.scrollY / h)) : 0;
+        post({ type: 'rw-scroll', ratio: ratio });
+      } catch (e) {}
+    }
+    window.addEventListener('scroll', reportScroll, { passive: true });
+    document.addEventListener('DOMContentLoaded', reportScroll);
+    window.addEventListener('load', reportScroll);
+  } catch (e) {}
+})();"##;
+
+/// 网页深色模式：应用深色主题开启时注入（简化反色方案，媒体/背景图二次反色还原）。
+const DARK_WEB_JS: &str = r##"(function(){
+  function apply() {
+    try {
+      if (document.getElementById('rw-dark-mode')) return true;
+      var root = document.head || document.documentElement;
+      if (!root) return false;
+      var s = document.createElement('style');
+      s.id = 'rw-dark-mode';
+      s.textContent = 'html{filter:invert(1) hue-rotate(180deg) !important;background:#121212 !important;}'
+        + 'img,video,picture,canvas,iframe,svg,[style*="background-image"]{filter:invert(1) hue-rotate(180deg) !important;}';
+      root.appendChild(s);
+      return true;
+    } catch (e) { return true; }
+  }
+  if (!apply()) {
+    document.addEventListener('DOMContentLoaded', apply);
+    setTimeout(apply, 200);
+    setTimeout(apply, 800);
+  }
+})();"##;
+
 /// 隐藏网页浮框（登录/评论弹窗、悬浮工具条等）的注入脚本。
 /// 标记 position: fixed / sticky 的小型浮框，排除细长顶栏/底栏导航、窄侧栏、多链接导航栏、
 /// 含正文的整页容器，以及订阅墙/需用户处理的提示弹层（保留提示，避免误以为页面故障）；
@@ -114,7 +196,7 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
     ensureStyle();
     var root = document.body || document.documentElement;
     if (!root) return;
-    var all = root.querySelectorAll('*');
+    var all = root.querySelectorAll('[class],[id],[style],nav,header,footer,aside,iframe');
     var vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
     var vh = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0);
     for (var i = 0; i < all.length; i++) {
@@ -211,6 +293,7 @@ fn build_article_webview(
     // Chromium 会对未加载完的 <head> 样式表封锁首帧绘制，被墙字体
     //（fonts.googleapis.com 等）永远不返回，页面就一直白屏无法滚动；6 秒硬上限
     .initialization_script("try{history.scrollRestoration='manual';window.scrollTo(0,0);}catch(e){}try{var __d=document.documentElement;__d.style.visibility='hidden';var __ok=function(){if(document.readyState==='loading')return false;var ls=document.querySelectorAll('link[rel=stylesheet]');for(var i=0;i<ls.length;i++){if(!ls[i].sheet)return false;}return true;};var __r=function(){clearInterval(__p);__d.style.visibility='';};var __p=setInterval(function(){if(__ok())__r();},60);var __fix=function(){var ls=document.querySelectorAll('link[rel=stylesheet]');for(var i=0;i<ls.length;i++){if(!ls[i].sheet&&!ls[i].__rwF){ls[i].__rwF=1;ls[i].media='not all';ls[i].addEventListener('load',function(){this.media='all';});}}};document.addEventListener('DOMContentLoaded',function(){setTimeout(function(){__fix();__r();},1500);});setTimeout(function(){__fix();__r();},6000);}catch(e){}")
+    .initialization_script(PAGE_HOOK_JS)
     // 注：Tauri 的 on_web_resource_request 只对应用自身资源（自定义协议）生效，
     // 外部网站请求不经过它，广告拦截/挂死资源处理在下方 WebView2 COM 全量过滤器里做
     .on_page_load(move |wv, payload| {
@@ -225,14 +308,17 @@ fn build_article_webview(
             if let Some(js) = adblock::cosmetic_js(&host) {
                 let _ = wv.eval(&js);
             }
-            let hide_floaters = app_handle2
+            let (hide_floaters, dark_mode) = app_handle2
                 .state::<commands::AppState>()
                 .settings
                 .lock()
-                .map(|s| s.hide_floaters)
-                .unwrap_or(true);
+                .map(|s| (s.hide_floaters, s.theme == "深色" && s.web_dark_mode))
+                .unwrap_or((true, false));
             if hide_floaters {
                 let _ = wv.eval(HIDE_FLOATS_JS);
+            }
+            if dark_mode {
+                let _ = wv.eval(DARK_WEB_JS);
             }
         } else if payload.event() == tauri::webview::PageLoadEvent::Finished {
             // 页面加载完成（含失败）。
@@ -297,7 +383,9 @@ fn build_article_webview(
     let app_h = app_handle.clone();
     let _ = web_wv.with_webview(move |pwv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
-        use webview2_com::{take_pwstr, WebResourceRequestedEventHandler};
+        use webview2_com::{
+            take_pwstr, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
+        };
         use windows_core::HSTRING;
 
         let core = pwv.controller().CoreWebView2().expect("CoreWebView2");
@@ -311,6 +399,7 @@ fn build_article_webview(
         );
         let env = pwv.environment();
         let mut token: i64 = 0;
+        let app_h_msg = app_h.clone();
         let _ = core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -337,6 +426,35 @@ fn build_article_webview(
                         &HSTRING::from(""),
                     )?;
                     args.SetResponse(&resp)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+        // 接收页面钩子消息：外链交系统浏览器打开 / 回报滚动进度
+        let _ = core.add_WebMessageReceived(
+            &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut p = windows_core::PWSTR::null();
+                if args.TryGetWebMessageAsString(&mut p).is_ok() {
+                    let msg = take_pwstr(p);
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
+                        match v.get("type").and_then(|x| x.as_str()) {
+                            Some("rw-open-external") => {
+                                if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                                    if u.starts_with("http://") || u.starts_with("https://") {
+                                        let _ = open::that_detached(u);
+                                    }
+                                }
+                            }
+                            Some("rw-scroll") => {
+                                if let Some(r) = v.get("ratio").and_then(|x| x.as_f64()) {
+                                    let _ = app_h_msg.emit("web-scroll-progress", r);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Ok(())
             })),
@@ -404,6 +522,8 @@ fn main() {
             // 替代 iframe——解决滚轮滚动、站点拒绝内嵌问题，并做广告过滤。
             // 开启代理时网页视图也走代理；代理配置变化时在 web_show 中按需重建（见 ensure_article_webview）。
             ensure_article_webview(app.handle(), saved.proxy_enabled)?;
+            // 后台自动刷新调度（间隔变更由 save_settings 重建）
+            commands::start_auto_refresh(app.handle());
 
             // 广告过滤：按设置加载规则表（缺省/过期时后台下载，失败静默）
             adblock::set_enabled(saved.block_ads);
@@ -475,6 +595,7 @@ fn main() {
             commands::get_tree,
             commands::get_articles,
             commands::get_article,
+            commands::set_reading_progress,
             commands::set_article_read,
             commands::set_article_starred,
             commands::mark_all_read,
@@ -488,6 +609,9 @@ fn main() {
             commands::move_feed,
             commands::set_feed_proxy,
             commands::set_group_proxy,
+            commands::set_group_pinned,
+            commands::reorder_groups,
+            commands::reorder_feeds,
             commands::refresh_feed,
             commands::refresh_group,
             commands::refresh_all,
@@ -507,6 +631,7 @@ fn main() {
             commands::web_exit,
             commands::web_bounds,
             commands::web_scroll,
+            commands::web_scroll_restore,
             commands::web_reload,
             commands::adblock_pause,
             commands::shield_popup,
