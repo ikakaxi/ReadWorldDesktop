@@ -257,20 +257,13 @@ pub async fn discover_feeds(
 ) -> Result<DiscoveredSite, String> {
     let use_proxy = state.group_proxy_enabled(group_id);
     let client = state.client_with_proxy(use_proxy)?;
-    let (site_name, candidates) = net::discover_web_feeds(&client, &url).await?;
+    let (site_name, candidates) = net::discover_feed_candidates(&client, &url).await?;
     let feeds = candidates
         .into_iter()
-        .map(|(parsed, feed_url, site_url)| {
-            let title = if parsed.title.trim().is_empty() {
-                feed_url.clone()
-            } else {
-                parsed.title.trim().to_string()
-            };
-            FeedCandidate {
-                title,
-                url: feed_url,
-                site_url,
-            }
+        .map(|(title, feed_url, site_url)| FeedCandidate {
+            title,
+            url: feed_url,
+            site_url,
         })
         .collect();
     Ok(DiscoveredSite { site_name, feeds })
@@ -295,12 +288,44 @@ pub async fn add_selected_feeds(
     let use_proxy = state.group_proxy_enabled(group_id);
     let client = state.client_with_proxy(use_proxy)?;
     let custom = custom_name.unwrap_or_default();
-    // (解析结果, 实际 Feed URL, 站点 URL, 候选标题)
+    // 并发抓取勾选的订阅源（保留用户勾选顺序），加快多子源添加
+    let total = feeds.len();
+    let mut js: tokio::task::JoinSet<(
+        usize,
+        FeedCandidate,
+        Result<(net::ParsedFeedData, String, String), String>,
+    )> = tokio::task::JoinSet::new();
+    for (idx, item) in feeds.into_iter().enumerate() {
+        let client = client.clone();
+        js.spawn(async move {
+            let r = match tokio::time::timeout(
+                std::time::Duration::from_secs(12),
+                net::fetch_feed(&client, &item.url),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err("抓取超时".to_string()),
+            };
+            (idx, item, r)
+        });
+    }
+    let mut ordered: Vec<Option<(
+        FeedCandidate,
+        Result<(net::ParsedFeedData, String, String), String>,
+    )>> = (0..total).map(|_| None).collect();
+    while let Some(res) = js.join_next().await {
+        if let Ok((idx, item, r)) = res {
+            if idx < ordered.len() {
+                ordered[idx] = Some((item, r));
+            }
+        }
+    }
     let mut pending: Vec<(net::ParsedFeedData, String, String, String)> = Vec::new();
     let mut skipped = 0i64;
     let mut failed: Vec<String> = Vec::new();
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for item in feeds {
+    for (item, r) in ordered.into_iter().flatten() {
         let display = if item.title.trim().is_empty() {
             item.url.clone()
         } else {
@@ -310,7 +335,7 @@ pub async fn add_selected_feeds(
             skipped += 1;
             continue;
         }
-        match net::fetch_feed(&client, &item.url).await {
+        match r {
             Ok((parsed, feed_url, fetched_site_url)) => {
                 let site_url = if item.site_url.trim().is_empty() {
                     fetched_site_url

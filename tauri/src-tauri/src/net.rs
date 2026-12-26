@@ -263,13 +263,15 @@ fn html_title(html: &str) -> String {
     String::new()
 }
 
-/// 抓取网页并发现其下的多个订阅源候选（按发现顺序去重）。
-/// 返回（页面标题, [(解析结果, 实际 Feed URL, 站点 URL)]）。
-/// 输入本身是直接 RSS/Atom 链接时只返回一个候选且页面标题为空。
-pub async fn discover_web_feeds(
+/// 抓取网页并发现其下的订阅源候选（按发现顺序去重）。
+/// 返回（站点名, [(源标题, 源 URL, 站点 URL)]）。
+/// 网页里声明了 `<link rel="alternate">` 时直接返回这些候选（不再逐个预抓，弹框显示更快）；
+/// 没有声明链接时才并发验证 `/feed/`、`rss.xml` 兜底地址。
+/// 输入本身是直接 RSS/Atom 链接时只返回一个候选且站点名为空。
+pub async fn discover_feed_candidates(
     client: &reqwest::Client,
     raw_url: &str,
-) -> Result<(String, Vec<(ParsedFeedData, String, String)>), String> {
+) -> Result<(String, Vec<(String, String, String)>), String> {
     let mut url = raw_url.trim().to_string();
     if !url.to_lowercase().starts_with("http://") && !url.to_lowercase().starts_with("https://") {
         url = format!("https://{url}");
@@ -277,20 +279,64 @@ pub async fn discover_web_feeds(
     let (content, ct, final_url) = get_text(client, &url).await?;
     if let Ok(parsed) = parse_feed_bytes(&content) {
         if looks_like_feed(&ct, &content) {
-            return Ok((String::new(), vec![(parsed, final_url.clone(), final_url)]));
+            let title = if parsed.title.trim().is_empty() {
+                final_url.clone()
+            } else {
+                parsed.title.trim().to_string()
+            };
+            return Ok((String::new(), vec![(title, final_url.clone(), final_url)]));
         }
     }
     let page_title = html_title(&content);
+    // 先直接读取页面声明的订阅链接（title 属性作为候选名称）
+    let mut declared: Vec<(String, String)> = Vec::new();
+    {
+        let doc = Html::parse_document(&content);
+        if let Ok(sel) = Selector::parse("link") {
+            for el in doc.select(&sel) {
+                let t = el.value().attr("type").unwrap_or("").to_lowercase();
+                if !t.contains("rss") && !t.contains("atom") {
+                    continue;
+                }
+                let Some(href) = el.value().attr("href") else {
+                    continue;
+                };
+                if href.trim().is_empty() {
+                    continue;
+                }
+                let resolved = resolve_url(&final_url, href);
+                if declared.iter().any(|(_, u)| u == &resolved) {
+                    continue;
+                }
+                let title = el
+                    .value()
+                    .attr("title")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| resolved.clone());
+                declared.push((title, resolved));
+                if declared.len() >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    if !declared.is_empty() {
+        return Ok((
+            page_title,
+            declared
+                .into_iter()
+                .map(|(title, u)| (title, u, final_url.clone()))
+                .collect(),
+        ));
+    }
+    // 没有声明链接：并发尝试验证兜底候选（/feed/、rss.xml）
     let links = discover_feed_links(&content, &final_url);
     let n = links.len();
-    // 并发抓取候选订阅源（各自 10 秒超时），避免某个慢/失效站点拖住整个发现过程
-    let mut js: tokio::task::JoinSet<(
-        usize,
-        Option<(ParsedFeedData, String, String)>,
-    )> = tokio::task::JoinSet::new();
+    let mut js: tokio::task::JoinSet<(usize, Option<(String, String)>)> =
+        tokio::task::JoinSet::new();
     for (idx, link) in links.into_iter().enumerate() {
         let client = client.clone();
-        let page_url = final_url.clone();
         js.spawn(async move {
             let resp = match client
                 .get(&link)
@@ -320,14 +366,19 @@ pub async fn discover_web_feeds(
                 return (idx, None);
             }
             match parse_feed_bytes(&text) {
-                Ok(parsed) => (idx, Some((parsed, final_feed_url, page_url))),
+                Ok(parsed) => {
+                    let title = if parsed.title.trim().is_empty() {
+                        final_feed_url.clone()
+                    } else {
+                        parsed.title.trim().to_string()
+                    };
+                    (idx, Some((title, final_feed_url)))
+                }
                 Err(_) => (idx, None),
             }
         });
     }
-    let mut ordered: Vec<Option<(ParsedFeedData, String, String)>> =
-        (0..n).map(|_| None).collect();
-    let mut out: Vec<(ParsedFeedData, String, String)> = Vec::new();
+    let mut ordered: Vec<Option<(String, String)>> = (0..n).map(|_| None).collect();
     while let Some(res) = js.join_next().await {
         if let Ok((idx, Some(item))) = res {
             if idx < ordered.len() {
@@ -335,9 +386,10 @@ pub async fn discover_web_feeds(
             }
         }
     }
-    for item in ordered.into_iter().flatten() {
-        if !out.iter().any(|(_, u, _)| u == &item.1) {
-            out.push(item);
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for (title, feed_url) in ordered.into_iter().flatten() {
+        if !out.iter().any(|(_, u, _)| u == &feed_url) {
+            out.push((title, feed_url, final_url.clone()));
         }
     }
     if out.is_empty() {

@@ -1381,6 +1381,8 @@ function deleteGroupModal(id, name) {
 let _webShownBeforeModal = false;
 // 弹窗被关闭（取消按钮 / Esc / 点遮罩）时的回调，供等待用户选择的异步弹窗感知取消
 let _modalOnHide = null;
+// 弹窗内异步任务进行中（如添加订阅）时锁定，禁止 Esc/点遮罩关闭
+let _modalLocked = false;
 function modal(html, cls) {
   const body = $("modal-body");
   const overlay = $("modal-overlay");
@@ -1399,6 +1401,7 @@ function modal(html, cls) {
   if (first) setTimeout(() => first.focus(), 30);
 }
 function closeModal() {
+  if (_modalLocked) return;
   const was = $("modal-overlay").classList.contains("show");
   $("modal-overlay").classList.remove("show");
   if (was) {
@@ -1505,20 +1508,25 @@ function addFeedModal() {
     const groupId = groupVal === "" || groupVal === "__new__" ? null : Number(groupVal);
     const customName = urls.length === 1 ? ($("m-name").value.trim() || null) : null;
     $("m-ok").disabled = true;
-    // 第一步：先发现每个地址下的订阅源候选，不直接入库
+    // 第一步：并发发现每个地址下的订阅源候选，不直接入库
+    setStatus(`正在发现订阅源（共 ${urls.length} 个地址）…`);
+    const results = await Promise.all(urls.map(async (url) => {
+      try {
+        const res = await invoke("discover_feeds", { url, groupId });
+        return { url, res };
+      } catch (e) {
+        return { url, error: String(e) };
+      }
+    }));
     const discovered = [];
     const discoverErrors = [];
-    for (let i = 0; i < urls.length; i++) {
-      setStatus(`正在发现订阅源（${i + 1}/${urls.length}）：${urls[i]}`);
-      try {
-        const res = await invoke("discover_feeds", { url: urls[i], groupId });
-        if (!res.feeds || !res.feeds.length) {
-          discoverErrors.push(`${urls[i]}：未发现订阅源`);
-        } else {
-          discovered.push({ url: urls[i], site_name: res.site_name || "", feeds: res.feeds });
-        }
-      } catch (e) {
-        discoverErrors.push(`${urls[i]}：${e}`);
+    for (const r of results) {
+      if (r.error) {
+        discoverErrors.push(`${r.url}：${r.error}`);
+      } else if (!r.res || !r.res.feeds || !r.res.feeds.length) {
+        discoverErrors.push(`${r.url}：未发现订阅源`);
+      } else {
+        discovered.push({ url: r.url, site_name: r.res.site_name || "", feeds: r.res.feeds });
       }
     }
     if (!discovered.length) {
@@ -1536,32 +1544,42 @@ function addFeedModal() {
     const pickedSet = new Set(picked);
     let added = 0, skipped = 0;
     const failedTitles = [];
-    // 第三步：只添加勾选的子源；一个地址发现多个源时，该地址作为站点分组
-    for (let di = 0; di < discovered.length; di++) {
-      const d = discovered[di];
-      const chosen = d.feeds.filter((_, fi) => pickedSet.has(`${di}:${fi}`));
-      if (!chosen.length) continue;
-      const asGroup = d.feeds.length > 1;
-      setStatus(`正在添加订阅源：${d.site_name || d.url}`);
-      try {
-        const res = await invoke("add_selected_feeds", {
-          url: d.url,
-          groupId,
-          customName,
-          siteName: d.site_name || null,
-          asGroup,
-          feeds: chosen,
-        });
-        added += Number(res.added) || 0;
-        skipped += Number(res.skipped) || 0;
-        for (const f of (res.failed || [])) failedTitles.push(f);
-      } catch (e) {
-        if (String(e).includes("已存在")) {
-          skipped += chosen.length;
-        } else {
-          failedTitles.push(`${d.site_name || d.url}：${e}`);
+    const setLoading = (text) => {
+      const el = document.getElementById("pick-loading-text");
+      if (el) el.textContent = text;
+      setStatus(text);
+    };
+    // 第三步：只添加勾选的子源；弹框保持打开并显示加载提示，完成后关闭
+    try {
+      for (let di = 0; di < discovered.length; di++) {
+        const d = discovered[di];
+        const chosen = d.feeds.filter((_, fi) => pickedSet.has(`${di}:${fi}`));
+        if (!chosen.length) continue;
+        const asGroup = d.feeds.length > 1;
+        setLoading(`正在添加订阅源（${di + 1}/${discovered.length}）：${d.site_name || d.url}…`);
+        try {
+          const res = await invoke("add_selected_feeds", {
+            url: d.url,
+            groupId,
+            customName,
+            siteName: d.site_name || null,
+            asGroup,
+            feeds: chosen,
+          });
+          added += Number(res.added) || 0;
+          skipped += Number(res.skipped) || 0;
+          for (const f of (res.failed || [])) failedTitles.push(f);
+        } catch (e) {
+          if (String(e).includes("已存在")) {
+            skipped += chosen.length;
+          } else {
+            failedTitles.push(`${d.site_name || d.url}：${e}`);
+          }
         }
       }
+    } finally {
+      _modalLocked = false;
+      closeModal();
     }
     await loadTree();
     loadArticles();
@@ -1642,6 +1660,10 @@ function pickDiscoveredFeedsModal(discovered) {
         <span class="pick-count" id="pick-count"></span>
       </div>
       <div class="pick-list" id="pick-list">${listHtml}</div>
+      <div class="pick-loading" id="pick-loading" style="display:none">
+        <span class="pick-spinner"></span>
+        <span id="pick-loading-text">正在添加订阅源…</span>
+      </div>
       <div class="m-actions">
         <button class="btn" id="m-cancel">取消</button>
         <button class="btn primary" id="m-ok">添加</button>
@@ -1683,11 +1705,25 @@ function pickDiscoveredFeedsModal(discovered) {
       });
     }
     refresh();
-    $("m-cancel").onclick = () => finish(null);
+    $("m-cancel").onclick = () => {
+      if (_modalLocked) return;
+      finish(null);
+    };
     okBtn.onclick = () => {
+      if (_modalLocked) return;
       const values = itemCbs.filter((c) => c.checked).map((c) => c.value);
       if (!values.length) return;
-      finish(values);
+      // 确认后保持弹框打开并显示加载中，等添加流程结束后再由外层关闭
+      settled = true;
+      _modalOnHide = null;
+      _modalLocked = true;
+      for (const el of document.querySelectorAll("#pick-list input[type=checkbox]")) el.disabled = true;
+      allCb.disabled = true;
+      $("m-cancel").disabled = true;
+      okBtn.disabled = true;
+      $("pick-loading-text").textContent = "正在添加订阅源…";
+      $("pick-loading").style.display = "flex";
+      resolve(values);
     };
   });
 }

@@ -761,6 +761,24 @@ html, body {
 .modal .pick-child { padding-left: 48px; }
 .modal .pick-standalone { padding: 6px 10px; gap: 6px; }
 .modal .pick-standalone-indent { flex: none; width: 18px; }
+.modal .pick-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.modal .pick-spinner {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--divider);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+.modal .pick-loading + .m-actions { margin-top: 8px; }
 .modal .btn:disabled { opacity: .5; cursor: default; pointer-events: none; }
 .btn {
   border: 1px solid var(--control-border);
