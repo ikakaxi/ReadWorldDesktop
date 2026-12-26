@@ -741,9 +741,19 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.modal .pick-group-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+}
+.modal .pick-group-icon svg { width: 14px; height: 14px; }
 .modal .pick-group-count { flex: none; font-size: 11.5px; color: var(--text-secondary); }
 .modal .pick-group-node.collapsed .pick-group-children { display: none; }
-.modal .pick-child { padding-left: 32px; }
+.modal .pick-child { padding-left: 68px; }
 .modal .pick-standalone { padding: 6px 10px; }
 .modal .btn:disabled { opacity: .5; cursor: default; pointer-events: none; }
 .btn {

@@ -1632,6 +1632,7 @@ function pickDiscoveredFeedsModal(discovered) {
           <div class="pick-group-row">
             <button class="pick-twisty" type="button" title="展开/收起">${icon("chevron")}</button>
             <input type="checkbox" class="pick-group-cb" checked title="选择/取消该组全部子源"/>
+            <span class="pick-group-icon">${icon("folder")}</span>
             <span class="pick-group-name">${escapeHtml(name)}</span>
             <span class="pick-group-count">${d.feeds.length}</span>
           </div>
