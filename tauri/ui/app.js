@@ -80,6 +80,7 @@ const state = {
   webFull: false,     // 专注阅读：隐藏侧栏与文章列表，阅读区占满整行（仅会话内）
   webArticleId: null, // 子 webview 当前加载的文章 id（重复点击当前文章时不做任何动作）
   pendingWebScroll: 0, // 网页加载完成后要恢复的滚动比例
+  restoringScroll: false, // 纯净模式正在恢复滚动位置（期间不保存进度）
   adblockCount: 0,    // 本次页面已拦截广告请求数
   adblockUrls: [],    // 去重后的已拦截 URL（盾牌点击展示）
   adblockPaused: false,
@@ -620,6 +621,7 @@ function sanitizeHtml(html) {
 async function openArticle(a, row) {
   // 网页视图下重复点击当前文章：不做任何动作
   if (state.settings.reader_web_mode && a.url && state.webArticleId === a.id && state.webShowing) return;
+  stopReaderRestore();
   state.current = a;
   saveSelectionState();
   document.querySelectorAll(".art-row.selected").forEach((n) => n.classList.remove("selected"));
@@ -663,6 +665,7 @@ async function openArticle(a, row) {
 
   // 列表接口不传正文，打开时才按 id 取完整文章（含正文/提取缓存/阅读进度）
   if (!a._detailLoaded) {
+    $("reader-body").scrollTop = 0;
     $("article-content").innerHTML = '<p style="color:var(--text-secondary)">正在加载…</p>';
     try {
       const detail = await invoke("get_article", { id: a.id });
@@ -676,19 +679,10 @@ async function openArticle(a, row) {
     if (!state.current || state.current.id !== a.id) return;
   }
 
-  const restoreScroll = () => {
-    const body = $("reader-body");
-    const ratio = Math.max(0, Math.min(1, a.reading_progress || 0));
-    requestAnimationFrame(() => {
-      if (!state.current || state.current.id !== a.id) return;
-      const max = Math.max(0, body.scrollHeight - body.clientHeight);
-      body.scrollTop = ratio > 0.005 ? max * ratio : 0;
-    });
-  };
   const render = (html) => {
     hideLoadBar();
     $("article-content").innerHTML = sanitizeHtml(html) || "<p>（无正文，点击右上角按钮打开原文链接）</p>";
-    restoreScroll();
+    startReaderRestore(a);
   };
 
   // 纯净模式优先显示已缓存的正文提取结果；没有则抓原文提取正文，
@@ -735,10 +729,55 @@ $("article-content").addEventListener("auxclick", (e) => {
   invoke("open_external", { url: href }).catch(() => {});
 });
 
+// 纯净模式滚动位置恢复：图片/字体加载会撑高页面，持续按比例校正直到布局稳定；
+// 用户一旦操作（滚轮/点击/按键）立即停止，避免抢滚动条。恢复期间不写入进度，防止把比例写偏。
+let readerRestoreState = null;
+function stopReaderRestore() {
+  if (readerRestoreState) {
+    clearInterval(readerRestoreState.timer);
+    clearTimeout(readerRestoreState.timeout);
+    try { readerRestoreState.cleanup(); } catch { }
+    readerRestoreState = null;
+  }
+  state.restoringScroll = false;
+}
+function startReaderRestore(a) {
+  stopReaderRestore();
+  const body = $("reader-body");
+  const ratio = Math.max(0, Math.min(1, a.reading_progress || 0));
+  if (ratio <= 0.005) {
+    body.scrollTop = 0;
+    return;
+  }
+  state.restoringScroll = true;
+  const apply = () => {
+    if (!state.current || state.current.id !== a.id) {
+      stopReaderRestore();
+      return;
+    }
+    const max = Math.max(0, body.scrollHeight - body.clientHeight);
+    if (max > 0) {
+      const target = Math.round(max * ratio);
+      if (Math.abs(body.scrollTop - target) > 2) body.scrollTop = target;
+    }
+  };
+  const events = ["wheel", "touchstart", "mousedown", "pointerdown", "keydown"];
+  const opts = { passive: true, capture: true };
+  const cancelOnUser = () => stopReaderRestore();
+  events.forEach((ev) => window.addEventListener(ev, cancelOnUser, opts));
+  const cleanup = () => events.forEach((ev) => window.removeEventListener(ev, cancelOnUser, opts));
+  const timer = setInterval(apply, 80);
+  const timeout = setTimeout(() => stopReaderRestore(), 10000);
+  readerRestoreState = { timer, timeout, cleanup };
+  apply();
+  requestAnimationFrame(apply);
+}
+
 // 纯净模式阅读进度记忆 + 可选滚动自动标已读
 let readerScrollTimer = null;
 $("reader-body").addEventListener("scroll", () => {
   if (!state.current || !state.settings || state.settings.reader_web_mode) return;
+  if (state.restoringScroll) return;
   if (!state.current._detailLoaded) return;
   const a = state.current;
   const body = $("reader-body");
@@ -777,14 +816,19 @@ function hideLoadBar() {
   loadBarTimer = null;
   $("load-bar").classList.remove("active");
 }
-// 子 webview 页面加载完成（含失败）时由 Rust 侧发出
-listen("web-loaded", () => {
-  hideLoadBar();
+function restorePendingWebScroll() {
   if (state.pendingWebScroll > 0.005 && state.webArticleId) {
     const ratio = state.pendingWebScroll;
     state.pendingWebScroll = 0;
     invoke("web_scroll_restore", { ratio }).catch(() => {});
   }
+}
+// 子页面 DOM 就绪即开始恢复滚动位置（不必等所有字体/图片加载完或 6 秒兜底）
+listen("web-ready", () => restorePendingWebScroll());
+// 子 webview 页面加载完成（含失败）时由 Rust 侧发出
+listen("web-loaded", () => {
+  hideLoadBar();
+  restorePendingWebScroll();
 });
 
 // 滚轮输入兜底：主界面与原生子 webview 各是一个 HWND，部分系统把 WM_MOUSEWHEEL
@@ -1112,6 +1156,7 @@ function selectNode(node, silent) {
     state.webShowing = false;
     invoke("web_exit").catch(() => {});
   }
+  stopReaderRestore();
   state.webArticleId = null;
   state.pendingWebScroll = 0;
   $("reader-body").style.display = "";
@@ -1535,7 +1580,7 @@ function addFeedModal() {
   const opts = buildGroupOptions(groups0, defId);
   modal(`<h3>添加订阅</h3>
     <div class="m-row"><label>订阅地址（RSS / Atom 链接或网页；支持批量，用逗号、分号、空格分隔多个地址）：</label><textarea id="m-url" rows="3"></textarea></div>
-    <div class="m-row"><label>自定义名称（可选，仅添加单个地址时生效）：</label><input type="text" id="m-name"/></div>
+    <div class="m-row"><label>自定义名称（可选，仅添加单个地址时生效：单源为订阅源名，多源为该地址的分组名）：</label><input type="text" id="m-name"/></div>
     <div class="m-row"><label>分组：</label><select id="m-group">${opts}<option value="__new__">新建分组…</option></select></div>
     <div class="m-actions"><button class="btn" id="m-cancel">取消</button><button class="btn primary" id="m-ok">添加</button></div>`);
   setTimeout(() => $("m-url").focus(), 30);
@@ -1560,7 +1605,7 @@ function addFeedModal() {
   };
   $("m-cancel").onclick = closeModal;
   $("m-ok").onclick = async () => {
-    // 批量导入：按中英文逗号/分号/空格（含全角空格、换行、Tab）分隔
+    // 批量添加：按中英文逗号/分号/空格（含全角空格、换行、Tab）分隔
     const urls = [...new Set(
       $("m-url").value.split(/[，,；; \u3000\t\r\n]+/).map((s) => s.trim()).filter(Boolean)
     )];
@@ -1573,27 +1618,94 @@ function addFeedModal() {
     const groupId = groupVal === "" || groupVal === "__new__" ? null : Number(groupVal);
     const customName = urls.length === 1 ? ($("m-name").value.trim() || null) : null;
     $("m-ok").disabled = true;
-    let added = 0, exists = 0, failed = 0;
-    const errors = [];
+    // 第一步：先发现每个地址下的订阅源候选，不直接入库
+    const discovered = [];
+    const discoverErrors = [];
     for (let i = 0; i < urls.length; i++) {
-      setStatus(`正在添加订阅源（${i + 1}/${urls.length}）：${urls[i]}`);
+      setStatus(`正在发现订阅源（${i + 1}/${urls.length}）：${urls[i]}`);
       try {
-        added += Number(await invoke("add_feed", { url: urls[i], groupId, customName })) || 1;
+        const res = await invoke("discover_feeds", { url: urls[i], groupId });
+        if (!res.feeds || !res.feeds.length) {
+          discoverErrors.push(`${urls[i]}：未发现订阅源`);
+        } else {
+          discovered.push({ url: urls[i], site_name: res.site_name || "", feeds: res.feeds });
+        }
       } catch (e) {
-        if (String(e).includes("已存在")) exists++;
-        else { failed++; errors.push(`${urls[i]}：${e}`); }
+        discoverErrors.push(`${urls[i]}：${e}`);
       }
     }
-    closeModal();
+    if (!discovered.length) {
+      closeModal();
+      setStatus("添加失败");
+      infoModal("添加订阅", discoverErrors.length ? discoverErrors.join("\n") : "未发现可用的订阅源。");
+      return;
+    }
+    // 第二步：与导入 OPML 一致的勾选弹窗（按地址分组显示其子源，默认全选）
+    const sections = discovered.map((d, di) => {
+      let host = "";
+      try { host = new URL(d.url).host; } catch { }
+      return {
+        name: d.site_name || host || d.url,
+        items: d.feeds.map((f, fi) => ({
+          value: `${di}:${fi}`,
+          title: f.title || f.url,
+          subtitle: f.url,
+        })),
+      };
+    });
+    const picked = await pickSourcesModal({
+      title: "选择要添加的订阅源",
+      sections,
+      okLabel: "添加",
+    });
+    if (!picked) {
+      setStatus("已取消添加");
+      return;
+    }
+    const pickedSet = new Set(picked);
+    let added = 0, skipped = 0;
+    const failedTitles = [];
+    // 第三步：只添加勾选的子源；一个地址发现多个源时，该地址作为站点分组
+    for (let di = 0; di < discovered.length; di++) {
+      const d = discovered[di];
+      const chosen = d.feeds.filter((_, fi) => pickedSet.has(`${di}:${fi}`));
+      if (!chosen.length) continue;
+      const asGroup = d.feeds.length > 1;
+      setStatus(`正在添加订阅源：${d.site_name || d.url}`);
+      try {
+        const res = await invoke("add_selected_feeds", {
+          url: d.url,
+          groupId,
+          customName,
+          siteName: d.site_name || null,
+          asGroup,
+          feeds: chosen,
+        });
+        added += Number(res.added) || 0;
+        skipped += Number(res.skipped) || 0;
+        for (const f of (res.failed || [])) failedTitles.push(f);
+      } catch (e) {
+        if (String(e).includes("已存在")) {
+          skipped += chosen.length;
+        } else {
+          failedTitles.push(`${d.site_name || d.url}：${e}`);
+        }
+      }
+    }
     await loadTree();
     loadArticles();
-    if (failed === 0) {
-      setStatus(`添加完成：新增 ${added} 个订阅源${exists > 0 ? `，${exists} 个已存在跳过` : ""}`);
-      if (added === 0 && exists > 0)
-        infoModal("添加订阅", "所选订阅源均已存在。");
-    } else {
-      setStatus(`添加完成：新增 ${added}，失败 ${failed}，已存在 ${exists}`);
-      infoModal("添加订阅", "以下订阅源添加失败：\n" + errors.join("\n"));
+    if (added === 0 && skipped > 0 && failedTitles.length === 0 && discoverErrors.length === 0) {
+      setStatus("所选订阅源均已存在");
+      infoModal("添加订阅", "所选订阅源均已存在。");
+      return;
+    }
+    const failedCount = failedTitles.length + discoverErrors.length;
+    setStatus(`添加完成：新增 ${added} 个订阅源${skipped ? `，跳过 ${skipped} 个已存在` : ""}${failedCount ? `，失败 ${failedCount} 个` : ""}`);
+    if (failedCount > 0) {
+      const lines = [];
+      if (failedTitles.length) lines.push("以下订阅源添加失败：\n" + failedTitles.join("\n"));
+      if (discoverErrors.length) lines.push("以下地址发现失败：\n" + discoverErrors.join("\n"));
+      infoModal("添加订阅", lines.join("\n\n"));
     }
   };
 }

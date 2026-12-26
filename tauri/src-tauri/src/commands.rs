@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 
 use crate::db::{self, Db};
@@ -228,25 +228,110 @@ pub fn delete_read_articles(state: tauri::State<AppState>) -> Result<(), String>
 
 // ---------- 订阅源 / 分组管理 ----------
 
+#[derive(Serialize, Deserialize, Clone)]
+pub struct FeedCandidate {
+    pub title: String,
+    pub url: String,
+    pub site_url: String,
+}
+
+#[derive(Serialize, Clone)]
+pub struct DiscoveredSite {
+    pub site_name: String,
+    pub feeds: Vec<FeedCandidate>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct AddFeedsResult {
+    pub added: i64,
+    pub skipped: i64,
+    pub failed: Vec<String>,
+}
+
+/// 第一步：抓取网页地址，发现其下的订阅源候选（只返回标题/地址，不写库）。
 #[tauri::command]
-pub async fn add_feed(
+pub async fn discover_feeds(
+    state: tauri::State<'_, AppState>,
+    url: String,
+    group_id: Option<i64>,
+) -> Result<DiscoveredSite, String> {
+    let use_proxy = state.group_proxy_enabled(group_id);
+    let client = state.client_with_proxy(use_proxy)?;
+    let (site_name, candidates) = net::discover_web_feeds(&client, &url).await?;
+    let feeds = candidates
+        .into_iter()
+        .map(|(parsed, feed_url, site_url)| {
+            let title = if parsed.title.trim().is_empty() {
+                feed_url.clone()
+            } else {
+                parsed.title.trim().to_string()
+            };
+            FeedCandidate {
+                title,
+                url: feed_url,
+                site_url,
+            }
+        })
+        .collect();
+    Ok(DiscoveredSite { site_name, feeds })
+}
+
+/// 第二步：按用户勾选的候选订阅源写入数据库。
+/// as_group = true（网页地址下发现多个订阅源）时，网页地址对应一个站点分组，
+/// 勾选的子源作为该分组下的内容；否则作为单个订阅源加入所选分组。
+#[tauri::command]
+pub async fn add_selected_feeds(
     state: tauri::State<'_, AppState>,
     url: String,
     group_id: Option<i64>,
     custom_name: Option<String>,
-) -> Result<i64, String> {
+    site_name: Option<String>,
+    as_group: bool,
+    feeds: Vec<FeedCandidate>,
+) -> Result<AddFeedsResult, String> {
+    if feeds.is_empty() {
+        return Err("请至少选择一个订阅源。".into());
+    }
     let use_proxy = state.group_proxy_enabled(group_id);
     let client = state.client_with_proxy(use_proxy)?;
-    let (page_title, candidates) = net::discover_web_feeds(&client, &url).await?;
-    let multi = candidates.len() > 1;
-    let mut fresh: Vec<(net::ParsedFeedData, String, String)> = Vec::new();
-    for cand in candidates {
-        if state.db.feed_url_exists(&cand.1)? || fresh.iter().any(|c| c.1 == cand.1) {
+    let custom = custom_name.unwrap_or_default();
+    // (解析结果, 实际 Feed URL, 站点 URL, 候选标题)
+    let mut pending: Vec<(net::ParsedFeedData, String, String, String)> = Vec::new();
+    let mut skipped = 0i64;
+    let mut failed: Vec<String> = Vec::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in feeds {
+        let display = if item.title.trim().is_empty() {
+            item.url.clone()
+        } else {
+            item.title.trim().to_string()
+        };
+        if !seen_urls.insert(item.url.clone()) {
+            skipped += 1;
             continue;
         }
-        fresh.push(cand);
+        match net::fetch_feed(&client, &item.url).await {
+            Ok((parsed, feed_url, fetched_site_url)) => {
+                let site_url = if item.site_url.trim().is_empty() {
+                    fetched_site_url
+                } else {
+                    item.site_url.clone()
+                };
+                if state.db.feed_url_exists(&feed_url)?
+                    || pending.iter().any(|p| p.1 == feed_url)
+                {
+                    skipped += 1;
+                    continue;
+                }
+                pending.push((parsed, feed_url, site_url, display));
+            }
+            Err(_) => failed.push(display),
+        }
     }
-    if fresh.is_empty() {
+    if pending.is_empty() {
+        if !failed.is_empty() {
+            return Err(format!("添加失败：{}", failed.join("、")));
+        }
         return Err("该订阅源已存在。".into());
     }
     let items_of = |parsed: &net::ParsedFeedData| {
@@ -266,70 +351,81 @@ pub async fn add_feed(
             })
             .collect::<Vec<_>>()
     };
-    let custom = custom_name.unwrap_or_default();
-    if !multi {
-        // 单个订阅源：保持原有行为
-        let (parsed, feed_url, site_url) = fresh.into_iter().next().unwrap();
-        let feed = db::Feed {
-            id: 0,
-            group_id,
-            title: if !custom.is_empty() {
-                custom
-            } else if parsed.title.trim().is_empty() {
-                url.clone()
-            } else {
-                parsed.title.clone()
-            },
-            url: feed_url,
-            site_url,
-            description: parsed.description.clone(),
-            last_updated: String::new(),
-            notify: true,
-            use_proxy: false,
-        };
-        let new_id = state.db.add_feed(&feed)?;
-        state.db.upsert_articles(new_id, &items_of(&parsed))?;
-        return Ok(1);
-    }
-    // 网页发现多个订阅源：自动建立站点分组（类似分组显示），子项作为该分组下的订阅源
-    let site_name = if !custom.trim().is_empty() {
-        custom.trim().to_string()
-    } else if !page_title.trim().is_empty() {
-        page_title.trim().to_string()
-    } else {
-        url::Url::parse(&url)
-            .ok()
-            .and_then(|u| u.host_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| url.clone())
-    };
-    let groups = state.db.get_groups()?;
-    let gid = match groups.iter().find(|g| g.name.eq_ignore_ascii_case(&site_name)) {
-        Some(g) => g.id,
-        None => state.db.add_group(&site_name)?,
-    };
     let mut added = 0i64;
-    for (parsed, feed_url, site_url) in fresh {
-        let title = if parsed.title.trim().is_empty() {
-            feed_url.clone()
+    if as_group {
+        let group_name = if !custom.trim().is_empty() {
+            custom.trim().to_string()
+        } else if let Some(sn) = site_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sn.to_string()
         } else {
-            parsed.title.clone()
+            url::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_string()))
+                .unwrap_or_else(|| url.clone())
         };
-        let feed = db::Feed {
-            id: 0,
-            group_id: Some(gid),
-            title,
-            url: feed_url,
-            site_url,
-            description: parsed.description.clone(),
-            last_updated: String::new(),
-            notify: true,
-            use_proxy: false,
+        let groups = state.db.get_groups()?;
+        let gid = match groups
+            .iter()
+            .find(|g| g.name.eq_ignore_ascii_case(&group_name))
+        {
+            Some(g) => g.id,
+            None => state.db.add_group(&group_name)?,
         };
-        let new_id = state.db.add_feed(&feed)?;
-        state.db.upsert_articles(new_id, &items_of(&parsed))?;
-        added += 1;
+        for (parsed, feed_url, site_url, title) in pending {
+            let title = if !parsed.title.trim().is_empty() {
+                parsed.title.clone()
+            } else if !title.trim().is_empty() {
+                title
+            } else {
+                feed_url.clone()
+            };
+            let feed = db::Feed {
+                id: 0,
+                group_id: Some(gid),
+                title,
+                url: feed_url,
+                site_url,
+                description: parsed.description.clone(),
+                last_updated: String::new(),
+                notify: true,
+                use_proxy: false,
+            };
+            let new_id = state.db.add_feed(&feed)?;
+            state.db.upsert_articles(new_id, &items_of(&parsed))?;
+            added += 1;
+        }
+    } else {
+        for (parsed, feed_url, site_url, title) in pending {
+            let title = if !custom.trim().is_empty() {
+                custom.trim().to_string()
+            } else if !parsed.title.trim().is_empty() {
+                parsed.title.clone()
+            } else if !title.trim().is_empty() {
+                title
+            } else {
+                feed_url.clone()
+            };
+            let feed = db::Feed {
+                id: 0,
+                group_id,
+                title,
+                url: feed_url,
+                site_url,
+                description: parsed.description.clone(),
+                last_updated: String::new(),
+                notify: true,
+                use_proxy: false,
+            };
+            let new_id = state.db.add_feed(&feed)?;
+            state.db.upsert_articles(new_id, &items_of(&parsed))?;
+            added += 1;
+        }
     }
-    Ok(added)
+    Ok(AddFeedsResult {
+        added,
+        skipped,
+        failed,
+    })
 }
 
 #[tauri::command]
@@ -1416,7 +1512,8 @@ pub fn web_scroll(app: tauri::AppHandle, dy: f64, dx: Option<f64>) -> Result<(),
 }
 
 /// 恢复网页视图滚动进度（0~1 比例）；由前端在页面加载完成后调用。
-/// 持续校正数秒等待图片/懒加载撑开页面高度；用户主动操作（滚轮/点击/按键）立即停止校正。
+/// 用 ResizeObserver + 定时检查持续校正约 12 秒，适配懒加载图片/动态内容撑高页面；
+/// 用户主动操作（滚轮/点击/按键）立即停止校正。
 #[tauri::command]
 pub fn web_scroll_restore(app: tauri::AppHandle, ratio: f64) -> Result<(), String> {
     if WEB_HIDDEN.load(Ordering::SeqCst) {
@@ -1431,14 +1528,25 @@ pub fn web_scroll_restore(app: tauri::AppHandle, ratio: f64) -> Result<(), Strin
         r#"(function(){{
   try {{
     var ratio = {ratio};
-    var cancelled = false;
-    var until = Date.now() + 5000;
-    function stop() {{ cancelled = true; }}
-    ['wheel','touchstart','mousedown','pointerdown','keydown'].forEach(function(ev) {{
-      window.addEventListener(ev, stop, {{ once: true, passive: true, capture: true }});
+    var done = false;
+    var until = Date.now() + 12000;
+    var timer = null;
+    var ro = null;
+    var events = ['wheel','touchstart','mousedown','pointerdown','keydown'];
+    function finish() {{
+      if (done) return;
+      done = true;
+      if (timer) {{ clearInterval(timer); timer = null; }}
+      try {{ if (ro) ro.disconnect(); }} catch (e) {{}}
+      events.forEach(function(ev) {{ window.removeEventListener(ev, onUser, {{ capture: true }}); }});
+    }}
+    function onUser() {{ finish(); }}
+    events.forEach(function(ev) {{
+      window.addEventListener(ev, onUser, {{ passive: true, capture: true }});
     }});
     function apply() {{
-      if (cancelled || Date.now() > until) return;
+      if (done) return;
+      if (Date.now() > until) {{ finish(); return; }}
       try {{
         var h = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
         if (h > 0) {{
@@ -1446,9 +1554,14 @@ pub fn web_scroll_restore(app: tauri::AppHandle, ratio: f64) -> Result<(), Strin
           if (Math.abs((window.scrollY || 0) - target) > 2) window.scrollTo(0, target);
         }}
       }} catch (e) {{}}
-      setTimeout(apply, 120);
     }}
     apply();
+    timer = setInterval(apply, 150);
+    try {{
+      ro = new ResizeObserver(apply);
+      ro.observe(document.documentElement);
+      if (document.body) ro.observe(document.body);
+    }} catch (e) {{}}
   }} catch (e) {{}}
 }})();"#
     );

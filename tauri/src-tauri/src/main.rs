@@ -136,7 +136,7 @@ const PAGE_HOOK_JS: &str = r##"(function(){
     function onScroll() {
       // 页面刚打开时忽略布局抖动产生的滚动事件，避免把待恢复的进度覆盖成 0
       if (!armed) return;
-      var wait = 250 - (Date.now() - lastPost);
+      var wait = 180 - (Date.now() - lastPost);
       if (wait <= 0) {
         if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
         sendScroll();
@@ -146,6 +146,11 @@ const PAGE_HOOK_JS: &str = r##"(function(){
       }
     }
     window.addEventListener('scroll', onScroll, { passive: true });
+    document.addEventListener('DOMContentLoaded', function() {
+      try {
+        if (/^https?:/i.test(location.protocol)) post({ type: 'rw-ready' });
+      } catch (e) {}
+    });
   } catch (e) {}
 })();"##;
 
@@ -458,6 +463,9 @@ fn build_article_webview(
                                     }
                                 }
                             }
+                            Some("rw-ready") => {
+                                let _ = app_h_msg.emit("web-ready", ());
+                            }
                             Some("rw-scroll") => {
                                 if let Some(r) = v.get("ratio").and_then(|x| x.as_f64()) {
                                     let ratio = r.clamp(0.0, 1.0);
@@ -623,7 +631,8 @@ fn main() {
             commands::set_article_starred,
             commands::mark_all_read,
             commands::delete_read_articles,
-            commands::add_feed,
+            commands::discover_feeds,
+            commands::add_selected_feeds,
             commands::add_group,
             commands::rename_feed,
             commands::rename_group,
