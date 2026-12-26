@@ -2,6 +2,7 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use regex::Regex;
+use std::sync::OnceLock;
 use scraper::{Html, Selector};
 
 pub const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -140,9 +141,7 @@ fn normalize_xml_decl_encoding(text: &str) -> String {
     };
     let end = pos + rel_end;
     let decl = &text[pos..end];
-    let Ok(re) = Regex::new(r#"(?i)encoding\s*=\s*["'][^"']*["']"#) else {
-        return text.to_string();
-    };
+    let re = xml_decl_enc_regex();
     if !re.is_match(decl) {
         return text.to_string();
     }
@@ -259,6 +258,16 @@ pub fn discover_feed_links(html: &str, base_url: &str) -> Vec<String> {
     result
 }
 
+fn ws_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s+").unwrap())
+}
+
+fn xml_decl_enc_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)encoding\s*=\s*["'][^"']*["']"#).unwrap())
+}
+
 fn html_title(html: &str) -> String {
     let doc = Html::parse_document(html);
     if let Ok(sel) = Selector::parse("meta[property='og:site_name'],meta[name='application-name']") {
@@ -274,8 +283,7 @@ fn html_title(html: &str) -> String {
     if let Ok(sel) = Selector::parse("title") {
         if let Some(el) = doc.select(&sel).next() {
             let t = el.text().collect::<String>();
-            let re = Regex::new(r"\s+").unwrap();
-            return re.replace_all(&t, " ").trim().to_string();
+            return ws_regex().replace_all(&t, " ").trim().to_string();
         }
     }
     String::new()

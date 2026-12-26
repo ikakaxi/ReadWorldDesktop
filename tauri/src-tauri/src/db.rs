@@ -220,8 +220,7 @@ impl Db {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_articles_feed_pub ON articles(feed_id, published_at DESC);
              CREATE INDEX IF NOT EXISTS idx_articles_read ON articles(is_read);
-             CREATE INDEX IF NOT EXISTS idx_articles_starred ON articles(is_starred);
-             DROP TABLE IF EXISTS reading_progress;",
+             CREATE INDEX IF NOT EXISTS idx_articles_starred ON articles(is_starred);",
         )
         .map_err(|e| e.to_string())?;
 

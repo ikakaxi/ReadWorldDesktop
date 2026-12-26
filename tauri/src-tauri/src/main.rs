@@ -180,7 +180,7 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
     ensureStyle();
     var root = document.body || document.documentElement;
     if (!root) return;
-    var all = root.querySelectorAll('[class],[id],[style],nav,header,footer,aside,iframe');
+    var all = root.querySelectorAll('[class],[id],[style],div,section,nav,header,footer,aside,iframe,form,dialog,ins,ul,ol');
     var vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
     var vh = Math.max(document.documentElement.clientHeight || 0, window.innerHeight || 0);
     for (var i = 0; i < all.length; i++) {
