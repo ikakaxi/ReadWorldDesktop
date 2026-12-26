@@ -1097,7 +1097,7 @@ async function refreshNode(kind, id, name, btn) {
     else if (kind === "group") await invoke("refresh_group", { groupId: id });
     else await invoke("refresh_all");
   } catch (e) {
-    setStatus(e === "__cancelled__" ? "刷新已取消" : "刷新失败：" + e);
+    setStatus("刷新失败：" + e);
   }
 }
 
@@ -1110,7 +1110,7 @@ $("feed-tree").addEventListener("click", (e) => {
   refreshNode(kind, Number(idStr), node.dataset.name, btn);
 });
 
-$("btn-refresh-all").addEventListener("click", () => refreshNode("all", 0, "全部"));
+$("btn-refresh-all").addEventListener("click", () => refreshNode("all", 0, "全部", $("btn-refresh-all")));
 
 listen("status", (e) => {
   if (typeof e.payload === "string") setStatus(e.payload);
@@ -1365,8 +1365,8 @@ function showNodeMenu(kind, id, name, x, y) {
 function deleteGroupModal(id, name) {
   const finishDelete = async () => {
     await invoke("delete_group", { id });
-    loadTree();
-    loadArticles();
+    await loadTree();
+    await loadArticles();
   };
   const g = (state.tree.groups || []).find((x) => x.id === id);
   const feeds = g ? g.children || [] : [];

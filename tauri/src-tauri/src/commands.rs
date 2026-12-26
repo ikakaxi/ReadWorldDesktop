@@ -42,7 +42,6 @@ pub fn update_tray_tooltip(app: &tauri::AppHandle, state: &AppState) {
 pub struct AppState {
     pub db: Arc<Db>,
     pub settings: Mutex<AppSettings>,
-    pub cancel: Arc<AtomicBool>,
     pub refreshing: AtomicBool,
 }
 
@@ -51,7 +50,6 @@ impl AppState {
         Ok(AppState {
             db: Arc::new(Db::open()?),
             settings: Mutex::new(settings::load()),
-            cancel: Arc::new(AtomicBool::new(false)),
             refreshing: AtomicBool::new(false),
         })
     }
@@ -537,6 +535,11 @@ pub fn delete_feed(state: tauri::State<AppState>, id: i64) -> Result<(), String>
 
 #[tauri::command]
 pub fn delete_group(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
+    if let Some(g) = state.db.get_groups()?.into_iter().find(|g| g.id == id) {
+        if g.is_default {
+            return Err("默认分组不能删除".into());
+        }
+    }
     state.db.delete_group(id)
 }
 
@@ -611,7 +614,6 @@ fn begin_refresh(state: &AppState) -> Result<(), String> {
     if state.refreshing.swap(true, Ordering::SeqCst) {
         return Err("已有刷新任务进行中".into());
     }
-    state.cancel.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -636,6 +638,8 @@ pub async fn refresh_feed(
             &format!("刷新完成：{} 新增 {added} 篇", feed.title),
         );
         let _ = app.emit("refresh-done", added);
+        notify_new_articles(&app, &state, added);
+        update_tray_tooltip(&app, &state);
         Ok::<i64, String>(added)
     }
     .await;
@@ -656,7 +660,6 @@ async fn refresh_feeds_batch(
         return Ok((0, Vec::new()));
     }
     let db = state.db.clone();
-    let cancel = state.cancel.clone();
     let mut clients: [Option<reqwest::Client>; 2] = [None, None];
     let mut plans: Vec<(db::Feed, reqwest::Client)> = Vec::with_capacity(total);
     for feed in feeds {
@@ -679,53 +682,43 @@ async fn refresh_feeds_batch(
     let mut done = 0usize;
     let mut new_total = 0i64;
     let mut failed: Vec<String> = Vec::new();
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
-    let mut cancelled = false;
     while done < total {
-        tokio::select! {
-            res = js.join_next() => {
-                match res {
-                    Some(Ok((feed, Ok(n)))) => {
-                        new_total += n;
-                        let _ = app.emit("status", format!("已刷新 {}/{}：{}", done + 1, total, feed.title));
-                    }
-                    Some(Ok((feed, Err(_)))) => {
-                        let _ = app.emit("status", format!("刷新失败 {}/{}：{}", done + 1, total, feed.title));
-                        failed.push(feed.title);
-                    }
-                    Some(Err(_)) => {}
-                    None => break,
-                }
-                done += 1;
+        let Some(res) = js.join_next().await else {
+            break;
+        };
+        match res {
+            Ok((feed, Ok(n))) => {
+                new_total += n;
                 let _ = app.emit(
-                    "refresh-progress",
-                    Progress {
-                        done,
-                        total,
-                        message: format!("正在刷新：{label}（{done}/{total}）"),
-                    },
+                    "status",
+                    format!("已刷新 {}/{}：{}", done + 1, total, feed.title),
                 );
-                if let Some((feed, client)) = iter.next() {
-                    let db = db.clone();
-                    js.spawn(async move {
-                        let r = fetch_and_store(&db, &client, &feed).await;
-                        (feed, r)
-                    });
-                }
             }
-            _ = tick.tick() => {
-                if cancel.load(Ordering::SeqCst) {
-                    let _ = app.emit("status", "正在取消刷新…");
-                    js.abort_all();
-                    while js.join_next().await.is_some() {}
-                    cancelled = true;
-                    break;
-                }
+            Ok((feed, Err(_))) => {
+                let _ = app.emit(
+                    "status",
+                    format!("刷新失败 {}/{}：{}", done + 1, total, feed.title),
+                );
+                failed.push(feed.title);
             }
+            Err(_) => {}
         }
-    }
-    if cancelled {
-        return Err("__cancelled__".into());
+        done += 1;
+        let _ = app.emit(
+            "refresh-progress",
+            Progress {
+                done,
+                total,
+                message: format!("正在刷新：{label}（{done}/{total}）"),
+            },
+        );
+        if let Some((feed, client)) = iter.next() {
+            let db = db.clone();
+            js.spawn(async move {
+                let r = fetch_and_store(&db, &client, &feed).await;
+                (feed, r)
+            });
+        }
     }
     Ok((new_total, failed))
 }
@@ -803,13 +796,6 @@ pub async fn refresh_all(app: tauri::AppHandle, state: tauri::State<'_, AppState
     end_refresh(&state);
     let _ = app.emit("refresh-end", ());
     result
-}
-
-#[tauri::command]
-pub fn cancel_refresh(state: tauri::State<AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    state.cancel.store(true, Ordering::SeqCst);
-    emit_status(&app, "取消刷新…");
-    Ok(())
 }
 
 // ---------- 全文按需抓取 ----------

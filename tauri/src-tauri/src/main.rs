@@ -592,7 +592,6 @@ fn main() {
             commands::refresh_feed,
             commands::refresh_group,
             commands::refresh_all,
-            commands::cancel_refresh,
             commands::fetch_article_full_text,
             commands::get_icon,
             commands::open_external,
