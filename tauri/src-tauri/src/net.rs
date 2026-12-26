@@ -211,6 +211,16 @@ pub fn discover_feed_links(html: &str, base_url: &str) -> Vec<String> {
 
 fn html_title(html: &str) -> String {
     let doc = Html::parse_document(html);
+    if let Ok(sel) = Selector::parse("meta[property='og:site_name'],meta[name='application-name']") {
+        for el in doc.select(&sel) {
+            if let Some(c) = el.value().attr("content") {
+                let t = c.trim();
+                if !t.is_empty() {
+                    return t.to_string();
+                }
+            }
+        }
+    }
     if let Ok(sel) = Selector::parse("title") {
         if let Some(el) = doc.select(&sel).next() {
             let t = el.text().collect::<String>();

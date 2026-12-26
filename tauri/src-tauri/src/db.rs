@@ -517,7 +517,6 @@ impl Db {
         scope: &ArticleScope,
         search: &str,
         unread_only: bool,
-        sort: &str,
         limit: i64,
         offset: i64,
     ) -> Result<ArticlePage, String> {
@@ -567,7 +566,6 @@ impl Db {
         let total: i64 = conn
             .query_row(&total_sql, params_ref.as_slice(), |r| r.get(0))
             .map_err(|e| e.to_string())?;
-        let dir = if sort.eq_ignore_ascii_case("asc") { "ASC" } else { "DESC" };
         let sql = format!(
             "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, '', '',
                     a.author, a.url, a.published_at, a.is_read, a.is_starred, COALESCE(p.scroll_ratio, 0)
@@ -575,7 +573,7 @@ impl Db {
              LEFT JOIN feeds f ON f.id=a.feed_id
              LEFT JOIN reading_progress p ON p.article_id=a.id
              WHERE {unread_where}
-             ORDER BY a.published_at {dir}, a.id {dir} LIMIT {limit} OFFSET {offset}"
+             ORDER BY a.published_at DESC, a.id DESC LIMIT {limit} OFFSET {offset}"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt

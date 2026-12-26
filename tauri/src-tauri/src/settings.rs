@@ -29,8 +29,6 @@ pub struct AppSettings {
     /// 上一篇文章 / 下一篇文章快捷键。
     pub prev_article_hotkey: String,
     pub next_article_hotkey: String,
-    /// 文章列表排序：desc = 最新在前，asc = 最早在前。
-    pub article_sort: String,
     /// 滚动到文章底部附近时自动标为已读（默认关闭）。
     pub mark_read_on_scroll: bool,
     /// 网页视图深色模式（跟随应用深色主题自动启用）。
@@ -71,7 +69,6 @@ impl Default for AppSettings {
             web_full_hotkey: "Ctrl+L".into(),
             prev_article_hotkey: "Alt+ArrowUp".into(),
             next_article_hotkey: "Alt+ArrowDown".into(),
-            article_sort: "desc".into(),
             mark_read_on_scroll: false,
             web_dark_mode: true,
             window_left: None,
@@ -148,7 +145,6 @@ mod tests {
         assert_eq!(s.web_full_hotkey, "Ctrl+L");
         assert_eq!(s.prev_article_hotkey, "Alt+ArrowUp");
         assert_eq!(s.next_article_hotkey, "Alt+ArrowDown");
-        assert_eq!(s.article_sort, "desc");
         assert!(!s.mark_read_on_scroll);
         assert!(s.web_dark_mode);
         assert!(s.window_left.is_none() && s.window_top.is_none());
@@ -189,7 +185,6 @@ mod tests {
             web_full_hotkey: "Alt+L".into(),
             prev_article_hotkey: "Alt+ArrowLeft".into(),
             next_article_hotkey: "Alt+ArrowRight".into(),
-            article_sort: "asc".into(),
             mark_read_on_scroll: true,
             web_dark_mode: false,
             window_left: Some(12.5),

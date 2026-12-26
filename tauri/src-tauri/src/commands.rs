@@ -181,7 +181,6 @@ pub fn get_articles(
     scope: db::ArticleScope,
     search: String,
     unread_only: bool,
-    sort: String,
     limit: i64,
     offset: i64,
 ) -> Result<db::ArticlePage, String> {
@@ -189,7 +188,6 @@ pub fn get_articles(
         &scope,
         &search,
         unread_only,
-        &sort,
         limit.clamp(1, 200),
         offset.max(0),
     )

@@ -252,64 +252,116 @@ function nodeEl({ kind, id, name, iconHtml, chevron, unread, child }) {
     state.dragInfo = null;
     clearDragClasses();
   });
+  const clearDropHints = (except) => {
+    document.querySelectorAll(".node.drag-over-top,.node.drag-over-bottom,.node.drag-over-group").forEach((n) => {
+      if (n !== except) n.classList.remove("drag-over-top", "drag-over-bottom", "drag-over-group");
+    });
+  };
   div.addEventListener("dragover", (e) => {
     const di = state.dragInfo;
-    if (!di || di.kind !== kind || di.id === id) return;
-    if (kind === "feed") {
-      const f1 = (state.tree.feeds || []).find((x) => x.id === di.id);
-      const f2 = (state.tree.feeds || []).find((x) => x.id === id);
-      if (!f1 || !f2) return;
-      const g1 = f1.group_id != null ? f1.group_id : state.tree.default_group_id;
-      const g2 = f2.group_id != null ? f2.group_id : state.tree.default_group_id;
-      if (g1 !== g2) return;
-    }
+    if (!di || (di.id === id && di.kind === kind)) return;
+    const intoGroup = di.kind === "feed" && kind === "group";
+    const reorder = di.kind === kind && (kind === "feed" || kind === "group");
+    if (!intoGroup && !reorder) return;
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+    clearDropHints(div);
+    if (intoGroup) {
+      div.classList.remove("drag-over-top", "drag-over-bottom");
+      div.classList.add("drag-over-group");
+      return;
+    }
+    div.classList.remove("drag-over-group");
     const r = div.getBoundingClientRect();
     const before = e.clientY < r.top + r.height / 2;
-    document.querySelectorAll(".node.drag-over-top,.node.drag-over-bottom").forEach((n) => {
-      if (n !== div) n.classList.remove("drag-over-top", "drag-over-bottom");
-    });
     div.classList.toggle("drag-over-top", before);
     div.classList.toggle("drag-over-bottom", !before);
   });
   div.addEventListener("dragleave", (e) => {
-    if (!div.contains(e.relatedTarget)) div.classList.remove("drag-over-top", "drag-over-bottom");
+    if (!div.contains(e.relatedTarget)) div.classList.remove("drag-over-top", "drag-over-bottom", "drag-over-group");
   });
   div.addEventListener("drop", (e) => {
     const di = state.dragInfo;
-    if (!di || di.kind !== kind || di.id === id) return;
+    if (!di) return;
+    const intoGroup = di.kind === "feed" && kind === "group";
+    const reorder = di.kind === kind && (kind === "feed" || kind === "group") && di.id !== id;
+    if (!intoGroup && !reorder) return;
     e.preventDefault();
+    e.stopPropagation();
     const before = div.classList.contains("drag-over-top");
     const dragId = di.id;
     state.dragInfo = null;
     clearDragClasses();
-    reorderByDrop(kind, dragId, id, before);
+    if (intoGroup) reorderByDrop("feed", dragId, "group", id, true);
+    else reorderByDrop(kind, dragId, kind, id, before);
   });
   return div;
 }
 
 function clearDragClasses() {
-  document.querySelectorAll(".node.dragging,.node.drag-over-top,.node.drag-over-bottom").forEach((n) => {
-    n.classList.remove("dragging", "drag-over-top", "drag-over-bottom");
+  document.querySelectorAll(".node.dragging,.node.drag-over-top,.node.drag-over-bottom,.node.drag-over-group").forEach((n) => {
+    n.classList.remove("dragging", "drag-over-top", "drag-over-bottom", "drag-over-group");
   });
 }
 
-async function reorderByDrop(kind, dragId, targetId, before) {
+// 自由拖拽：分组任意排序；订阅源可跨分组拖到其他订阅源前后，或直接拖到分组上移入该分组末尾
+async function reorderByDrop(dragKind, dragId, targetKind, targetId, before) {
   try {
-    if (kind === "group") {
+    if (dragKind === "group" && targetKind === "group") {
       const ids = (state.tree.groups || []).map((g) => g.id).filter((id) => id !== dragId);
       const idx = ids.indexOf(targetId);
       if (idx < 0) return;
       ids.splice(before ? idx : idx + 1, 0, dragId);
       await invoke("reorder_groups", { ids });
-    } else {
-      const ids = (state.tree.feeds || []).map((f) => f.id).filter((id) => id !== dragId);
-      const idx = ids.indexOf(targetId);
-      if (idx < 0) return;
-      ids.splice(before ? idx : idx + 1, 0, dragId);
-      await invoke("reorder_feeds", { ids });
+      await loadTree();
+      return;
     }
+    if (dragKind !== "feed") return;
+    const feeds = state.tree.feeds || [];
+    const dragFeed = feeds.find((f) => f.id === dragId);
+    if (!dragFeed) return;
+    const defaultGid = state.tree.default_group_id;
+    const effGroup = (f) => (f.group_id != null ? f.group_id : defaultGid);
+    let targetGroupId;
+    let targetFeedId = null;
+    let append = false;
+    if (targetKind === "group") {
+      targetGroupId = targetId;
+      append = true;
+    } else {
+      const tf = feeds.find((f) => f.id === targetId);
+      if (!tf) return;
+      targetGroupId = effGroup(tf);
+      targetFeedId = targetId;
+    }
+    const { groups, topFeeds } = computeTree();
+    const order = [];
+    let placed = false;
+    for (const g of groups) {
+      const list = g.children.map((f) => f.id).filter((fid) => fid !== dragId);
+      if (!placed && g.id === targetGroupId) {
+        if (append) list.push(dragId);
+        else {
+          let idx = list.indexOf(targetFeedId);
+          if (idx < 0) idx = list.length - 1;
+          list.splice(before ? idx : idx + 1, 0, dragId);
+        }
+        placed = true;
+      }
+      order.push(...list);
+    }
+    for (const f of topFeeds) if (f.id !== dragId) order.push(f.id);
+    if (!placed) order.push(dragId);
+    if (effGroup(dragFeed) !== targetGroupId) {
+      let newGroupDb;
+      if (targetKind === "group") newGroupDb = targetGroupId;
+      else {
+        const tf = feeds.find((f) => f.id === targetFeedId);
+        newGroupDb = tf ? tf.group_id : null;
+      }
+      await invoke("move_feed", { id: dragId, groupId: newGroupDb });
+    }
+    await invoke("reorder_feeds", { ids: order });
     await loadTree();
   } catch (e) {
     setStatus("调整顺序失败：" + e);
@@ -461,7 +513,6 @@ async function loadArticles(reset = true) {
       scope,
       search: state.search,
       unreadOnly,
-      sort: state.settings.article_sort || "desc",
       limit: state.articlePageSize,
       offset,
     });
@@ -537,20 +588,6 @@ function fmtDate(iso) {
   return `${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function updateSortButton() {
-  const asc = state.settings && state.settings.article_sort === "asc";
-  $("btn-sort").textContent = asc ? "最早 ↑" : "最新 ↓";
-  $("btn-sort").title = asc ? "当前：最早在前（点击切换为最新在前）" : "当前：最新在前（点击切换为最早在前）";
-}
-$("btn-sort").addEventListener("click", async (e) => {
-  e.stopPropagation();
-  if (!state.settings) return;
-  state.settings.article_sort = state.settings.article_sort === "asc" ? "desc" : "asc";
-  updateSortButton();
-  saveSettings();
-  await loadArticles(true);
-});
-
 function updateListTitle() {
   const s = state.selected;
   const text = (state.search ? `搜索“${state.search}” · ` : "") + s.name;
@@ -558,7 +595,6 @@ function updateListTitle() {
     ? `<span class="unread-only-badge" title="当前仅显示未读文章">只看未读</span>`
     : "";
   $("list-title").innerHTML = `<span class="list-title-text">${escapeHtml(text)}</span>${badge}`;
-  updateSortButton();
 }
 
 // ---------- 阅读窗格 ----------
