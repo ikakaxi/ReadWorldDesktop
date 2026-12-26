@@ -120,21 +120,32 @@ const PAGE_HOOK_JS: &str = r##"(function(){
         return null;
       };
     } catch (e) {}
+    var armed = false;
+    setTimeout(function() { armed = true; }, 400);
     var lastPost = 0;
-    function reportScroll() {
-      var now = Date.now();
-      if (now - lastPost < 500) return;
-      lastPost = now;
+    function sendScroll() {
+      lastPost = Date.now();
       try {
         if (!/^https?:/i.test(location.protocol)) return;
         var h = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-        var ratio = h > 0 ? Math.min(1, Math.max(0, window.scrollY / h)) : 0;
+        var ratio = h > 0 ? Math.min(1, Math.max(0, (window.scrollY || 0) / h)) : 0;
         post({ type: 'rw-scroll', ratio: ratio });
       } catch (e) {}
     }
-    window.addEventListener('scroll', reportScroll, { passive: true });
-    document.addEventListener('DOMContentLoaded', reportScroll);
-    window.addEventListener('load', reportScroll);
+    var scrollTimer = null;
+    function onScroll() {
+      // 页面刚打开时忽略布局抖动产生的滚动事件，避免把待恢复的进度覆盖成 0
+      if (!armed) return;
+      var wait = 250 - (Date.now() - lastPost);
+      if (wait <= 0) {
+        if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
+        sendScroll();
+      } else if (!scrollTimer) {
+        // 尾部补偿：停止滚动后仍会上报最终位置
+        scrollTimer = setTimeout(function() { scrollTimer = null; sendScroll(); }, wait);
+      }
+    }
+    window.addEventListener('scroll', onScroll, { passive: true });
   } catch (e) {}
 })();"##;
 
@@ -449,7 +460,17 @@ fn build_article_webview(
                             }
                             Some("rw-scroll") => {
                                 if let Some(r) = v.get("ratio").and_then(|x| x.as_f64()) {
-                                    let _ = app_h_msg.emit("web-scroll-progress", r);
+                                    let ratio = r.clamp(0.0, 1.0);
+                                    let aid = commands::WEB_ARTICLE_ID
+                                        .load(std::sync::atomic::Ordering::SeqCst);
+                                    if aid > 0 {
+                                        if let Some(st) =
+                                            app_h_msg.try_state::<commands::AppState>()
+                                        {
+                                            let _ = st.db.set_reading_progress(aid, ratio);
+                                        }
+                                    }
+                                    let _ = app_h_msg.emit("web-scroll-progress", ratio);
                                 }
                             }
                             _ => {}
@@ -485,6 +506,8 @@ fn main() {
                 .title("Read World")
                 // 无边框窗口：窗口控制按钮由前端工具栏行末尾提供
                 .decorations(false)
+                // 关闭 Tauri 内置文件拖放拦截，否则 Windows WebView2 上 HTML5 拖拽排序不触发
+                .disable_drag_drop_handler()
                 .min_inner_size(760.0, 520.0)
                 .data_directory(db::data_dir().join("WebView2"));
             builder = match (saved.window_left, saved.window_top) {

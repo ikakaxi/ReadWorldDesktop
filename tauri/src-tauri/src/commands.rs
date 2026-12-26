@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -1172,6 +1172,9 @@ pub fn save_settings(
 
 pub const WEB_LABEL: &str = "web-article";
 
+/// 当前网页视图对应的文章 id（用于接收页面滚动进度并写入数据库；0 = 无）。
+pub static WEB_ARTICLE_ID: AtomicI64 = AtomicI64::new(0);
+
 /// 子 webview 是否被要求保持隐藏（导航加载期间 / 弹窗期间）。
 /// 页面加载完成事件据此决定是否 show，避免加载完成把弹窗盖住。
 pub static WEB_HIDDEN: AtomicBool = AtomicBool::new(true);
@@ -1247,6 +1250,7 @@ pub fn reset_web_state_for_recreate() {
     BLANK_IN_FLIGHT.store(false, Ordering::SeqCst);
     *PENDING_NAV.lock().unwrap() = None;
     *LAST_NAV.lock().unwrap() = None;
+    WEB_ARTICLE_ID.store(0, Ordering::SeqCst);
 }
 
 /// 延时收起网页视图：
@@ -1268,6 +1272,7 @@ pub fn spawn_delayed_hide(wv: tauri::Webview<tauri::Wry>) {
 #[tauri::command]
 pub fn web_exit(app: tauri::AppHandle) -> Result<(), String> {
     let wv = get_web(&app)?;
+    WEB_ARTICLE_ID.store(0, Ordering::SeqCst);
     if WEB_HIDDEN.load(Ordering::SeqCst) {
         return Ok(()); // 已隐藏
     }
@@ -1306,6 +1311,7 @@ pub async fn web_show(
     url: String,
     force: Option<bool>,
     feed_id: Option<i64>,
+    article_id: Option<i64>,
 ) -> Result<(), String> {
     // 网页视图按全局代理 / 订阅源及其分组配置决定是否走代理；
     // 代理状态变化时按新参数重建子 webview（WebView2 代理只能在环境创建时指定）
@@ -1318,6 +1324,7 @@ pub async fn web_show(
     };
     crate::ensure_article_webview(&app, use_proxy)?;
     let wv = get_web(&app)?;
+    WEB_ARTICLE_ID.store(article_id.unwrap_or(0), Ordering::SeqCst);
     let target: tauri::Url = url.parse().map_err(|e| format!("URL 解析失败：{e}"))?;
     let current = wv.url().ok().map(|u| u.as_str().to_string());
     if force.unwrap_or(false) || current.as_deref() != Some(target.as_str()) {
@@ -1367,6 +1374,7 @@ pub async fn web_show(
 pub fn web_hide(app: tauri::AppHandle) -> Result<(), String> {
     let wv = get_web(&app)?;
     WEB_HIDDEN.store(true, Ordering::SeqCst);
+    WEB_ARTICLE_ID.store(0, Ordering::SeqCst);
     wv.hide().map_err(|e| e.to_string())
 }
 
@@ -1408,6 +1416,7 @@ pub fn web_scroll(app: tauri::AppHandle, dy: f64, dx: Option<f64>) -> Result<(),
 }
 
 /// 恢复网页视图滚动进度（0~1 比例）；由前端在页面加载完成后调用。
+/// 持续校正数秒等待图片/懒加载撑开页面高度；用户主动操作（滚轮/点击/按键）立即停止校正。
 #[tauri::command]
 pub fn web_scroll_restore(app: tauri::AppHandle, ratio: f64) -> Result<(), String> {
     if WEB_HIDDEN.load(Ordering::SeqCst) {
@@ -1415,8 +1424,33 @@ pub fn web_scroll_restore(app: tauri::AppHandle, ratio: f64) -> Result<(), Strin
     }
     let wv = get_web(&app)?;
     let ratio = ratio.clamp(0.0, 1.0);
+    if ratio <= 0.001 {
+        return Ok(());
+    }
     let js = format!(
-        "setTimeout(function(){{try{{var h=Math.max(0,document.documentElement.scrollHeight-window.innerHeight);window.scrollTo(0,Math.round(h*{ratio})));}}catch(e){{}}}},60);"
+        r#"(function(){{
+  try {{
+    var ratio = {ratio};
+    var cancelled = false;
+    var until = Date.now() + 5000;
+    function stop() {{ cancelled = true; }}
+    ['wheel','touchstart','mousedown','pointerdown','keydown'].forEach(function(ev) {{
+      window.addEventListener(ev, stop, {{ once: true, passive: true, capture: true }});
+    }});
+    function apply() {{
+      if (cancelled || Date.now() > until) return;
+      try {{
+        var h = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+        if (h > 0) {{
+          var target = Math.round(h * ratio);
+          if (Math.abs((window.scrollY || 0) - target) > 2) window.scrollTo(0, target);
+        }}
+      }} catch (e) {{}}
+      setTimeout(apply, 120);
+    }}
+    apply();
+  }} catch (e) {{}}
+}})();"#
     );
     wv.eval(&js).map_err(|e| e.to_string())?;
     Ok(())

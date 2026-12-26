@@ -39,13 +39,23 @@ pub fn decode_bytes(bytes: &[u8], content_type: &str) -> String {
         enc_name = ct[pos + 8..].trim_matches(|c| c == '"' || c == ';').to_string();
     }
     if enc_name.is_empty() {
-        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(500)]).to_string();
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_string();
         let head_lower = head.to_lowercase();
         for key in ["encoding=", "charset="] {
             if let Some(pos) = head_lower.find(key) {
-                let rest = &head[pos + key.len()..];
-                let end = rest.find(|c: char| c == '"' || c == '\'' || c == '>' || c == ' ' || c == '/').unwrap_or(rest.len());
-                let cand = rest[..end].trim_matches(|c| c == '"' || c == '\'').to_string();
+                let rest = head[pos + key.len()..].trim_start();
+                // 去掉开头引号，再读到闭合引号/空白/结束符
+                let rest = rest
+                    .strip_prefix('"')
+                    .or_else(|| rest.strip_prefix('\''))
+                    .unwrap_or(rest);
+                let end = rest
+                    .find(|c: char| {
+                        c == '"' || c == '\'' || c == '>' || c == ' ' || c == '/'
+                            || c == '?' || c == '\r' || c == '\n' || c == ';'
+                    })
+                    .unwrap_or(rest.len());
+                let cand = rest[..end].trim().to_string();
                 if !cand.is_empty() {
                     enc_name = cand;
                     break;
@@ -101,9 +111,31 @@ pub struct ParsedItemData {
     pub published: String, // UTC ISO，空串表示未知
 }
 
+/// 传入的文本已是 UTF-8；把 XML 声明里的 encoding 改成 utf-8，
+/// 否则 feed-rs 会按原声明（如 gbk）再次解码 UTF-8 字节导致乱码或解析失败。
+fn normalize_xml_decl_encoding(text: &str) -> String {
+    let Some(pos) = text.find("<?xml") else {
+        return text.to_string();
+    };
+    let Some(rel_end) = text[pos..].find("?>") else {
+        return text.to_string();
+    };
+    let end = pos + rel_end;
+    let decl = &text[pos..end];
+    let Ok(re) = Regex::new(r#"(?i)encoding\s*=\s*["'][^"']*["']"#) else {
+        return text.to_string();
+    };
+    if !re.is_match(decl) {
+        return text.to_string();
+    }
+    let fixed = re.replace(decl, "encoding=\"utf-8\"");
+    format!("{}{}{}", &text[..pos], fixed, &text[end..])
+}
+
 /// 解析 Feed 内容（RSS 2.0 / Atom / RDF，feed-rs 统一处理）。
 pub fn parse_feed_bytes(text: &str) -> Result<ParsedFeedData, String> {
-    let cursor = Cursor::new(text.as_bytes());
+    let normalized = normalize_xml_decl_encoding(text);
+    let cursor = Cursor::new(normalized.as_bytes());
     let feed = feed_rs::parser::parse(cursor).map_err(|e| format!("解析失败：{e}"))?;
     let title = feed
         .title
@@ -205,7 +237,7 @@ pub fn discover_feed_links(html: &str, base_url: &str) -> Vec<String> {
             }
         }
     }
-    result.truncate(6);
+    result.truncate(8);
     result
 }
 
@@ -249,21 +281,63 @@ pub async fn discover_web_feeds(
         }
     }
     let page_title = html_title(&content);
-    let mut out: Vec<(ParsedFeedData, String, String)> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for link in discover_feed_links(&content, &final_url) {
-        if seen.iter().any(|u| u == &link) {
-            continue;
-        }
-        seen.push(link.clone());
-        if let Ok((c2, ct2, u2)) = get_text(client, &link).await {
-            if let Ok(p2) = parse_feed_bytes(&c2) {
-                if looks_like_feed(&ct2, &c2) {
-                    if !out.iter().any(|(_, u, _)| u == &u2) {
-                        out.push((p2, u2, final_url.clone()));
-                    }
-                }
+    let links = discover_feed_links(&content, &final_url);
+    let n = links.len();
+    // 并发抓取候选订阅源（各自 10 秒超时），避免某个慢/失效站点拖住整个发现过程
+    let mut js: tokio::task::JoinSet<(
+        usize,
+        Option<(ParsedFeedData, String, String)>,
+    )> = tokio::task::JoinSet::new();
+    for (idx, link) in links.into_iter().enumerate() {
+        let client = client.clone();
+        let page_url = final_url.clone();
+        js.spawn(async move {
+            let resp = match client
+                .get(&link)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => return (idx, None),
+            };
+            if !resp.status().is_success() {
+                return (idx, None);
             }
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let final_feed_url = resp.url().to_string();
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(_) => return (idx, None),
+            };
+            let text = decode_bytes(&bytes, &ct);
+            if !looks_like_feed(&ct, &text) {
+                return (idx, None);
+            }
+            match parse_feed_bytes(&text) {
+                Ok(parsed) => (idx, Some((parsed, final_feed_url, page_url))),
+                Err(_) => (idx, None),
+            }
+        });
+    }
+    let mut ordered: Vec<Option<(ParsedFeedData, String, String)>> =
+        (0..n).map(|_| None).collect();
+    let mut out: Vec<(ParsedFeedData, String, String)> = Vec::new();
+    while let Some(res) = js.join_next().await {
+        if let Ok((idx, Some(item))) = res {
+            if idx < ordered.len() {
+                ordered[idx] = Some(item);
+            }
+        }
+    }
+    for item in ordered.into_iter().flatten() {
+        if !out.iter().any(|(_, u, _)| u == &item.1) {
+            out.push(item);
         }
     }
     if out.is_empty() {
@@ -382,5 +456,17 @@ mod tests {
         assert!(!p.title.is_empty(), "标题为空, url={url}");
         assert!(!p.items.is_empty(), "文章列表为空");
         Ok(())
+    }
+
+    #[test]
+    fn decode_gbk_and_parse_feed() {
+        let xml = r#"<?xml version="1.0" encoding="gbk"?><rss version="2.0"><channel><title>中文标题</title><link>https://example.com</link><description>描述</description><item><title>文章一</title><guid>g1</guid><link>https://example.com/1</link><description>内容</description></item></channel></rss>"#;
+        let (bytes, _, _) = encoding_rs::GBK.encode(xml);
+        let text = decode_bytes(&bytes, "text/xml");
+        assert!(text.contains("中文标题"), "decoded={text}");
+        let parsed = parse_feed_bytes(&text).unwrap();
+        assert_eq!(parsed.title, "中文标题");
+        assert_eq!(parsed.items.len(), 1);
+        assert_eq!(parsed.items[0].title, "文章一");
     }
 }

@@ -418,8 +418,10 @@ async function loadIcon(f) {
   } catch { }
   if (state.icons[f.id]) {
     // 只替换对应订阅源节点的图标，避免整棵侧栏树重绘
+    // （feed 节点前面有一个空的 .n-icon 占位，真正的 globe 图标在后面，需替换最后一个）
     document.querySelectorAll(`.node[data-kind="feed"][data-id="${f.id}"]`).forEach((node) => {
-      const target = [...node.querySelectorAll(".n-icon")].find((el) => !el.classList.contains("chev"));
+      const targets = [...node.querySelectorAll(".n-icon")].filter((el) => !el.classList.contains("chev"));
+      const target = targets[targets.length - 1];
       if (target) target.outerHTML = `<img class="n-icon-img" src="${state.icons[f.id]}" alt=""/>`;
     });
   }
@@ -639,7 +641,7 @@ async function openArticle(a, row) {
     syncWebBounds();
     state.webArticleId = a.id;
     state.pendingWebScroll = a.reading_progress || 0;
-    invoke("web_show", { url: a.url, feedId: a.feed_id })
+    invoke("web_show", { url: a.url, feedId: a.feed_id, articleId: a.id })
       .then(() => { state.webShowing = true; syncWebBounds(); })
       .catch((e) => { hideLoadBar(); setStatus("网页视图加载失败：" + e); state.webShowing = false; state.webArticleId = null; });
     if (!a.is_read && state.settings.mark_read_on_open) markArticleRead(a, true);
@@ -750,18 +752,13 @@ $("reader-body").addEventListener("scroll", () => {
   if (state.settings.mark_read_on_scroll && ratio >= 0.85 && !a.is_read) markArticleRead(a, true);
 });
 
-// 网页视图滚动进度上报（由子 webview 注入脚本经 Rust 转发）
-let webScrollTimer = null;
+// 网页视图滚动进度上报（由子 webview 注入脚本经 Rust 转发，Rust 侧已写入数据库）
 listen("web-scroll-progress", (e) => {
   const ratio = Number(e.payload);
   if (!Number.isFinite(ratio)) return;
   const a = state.current;
   if (!a || !state.webArticleId || a.id !== state.webArticleId) return;
   a.reading_progress = Math.min(1, Math.max(0, ratio));
-  clearTimeout(webScrollTimer);
-  webScrollTimer = setTimeout(() => {
-    invoke("set_reading_progress", { articleId: a.id, ratio: a.reading_progress }).catch(() => {});
-  }, 600);
   if (state.settings && state.settings.mark_read_on_scroll && a.reading_progress >= 0.85 && !a.is_read) {
     markArticleRead(a, true);
   }
@@ -1477,7 +1474,11 @@ function closeModal() {
     _webShownBeforeModal = false;
     state.webShowing = true;
     syncWebBounds();
-    invoke("web_show", { url: state.current.url, feedId: state.current.feed_id }).catch(() => {});
+    invoke("web_show", {
+      url: state.current.url,
+      feedId: state.current.feed_id,
+      articleId: state.current.id,
+    }).catch(() => {});
   }
 }
 
