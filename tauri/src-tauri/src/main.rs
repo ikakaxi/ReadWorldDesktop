@@ -78,8 +78,7 @@ pub fn ensure_article_webview(app: &tauri::AppHandle, use_proxy: bool) -> Result
     Ok(())
 }
 
-/// 网页视图页面钩子：点击 http/https 链接/中键/新窗口一律交给系统浏览器打开；
-/// 同时向宿主回报滚动进度（供阅读进度记忆）。
+/// 网页视图页面钩子：点击 http/https 链接/中键/新窗口一律交给系统浏览器打开。
 const PAGE_HOOK_JS: &str = r##"(function(){
   try {
     if (window.__rwPageHook) return;
@@ -120,37 +119,6 @@ const PAGE_HOOK_JS: &str = r##"(function(){
         return null;
       };
     } catch (e) {}
-    var armed = false;
-    setTimeout(function() { armed = true; }, 400);
-    var lastPost = 0;
-    function sendScroll() {
-      lastPost = Date.now();
-      try {
-        if (!/^https?:/i.test(location.protocol)) return;
-        var h = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-        var ratio = h > 0 ? Math.min(1, Math.max(0, (window.scrollY || 0) / h)) : 0;
-        post({ type: 'rw-scroll', ratio: ratio });
-      } catch (e) {}
-    }
-    var scrollTimer = null;
-    function onScroll() {
-      // 页面刚打开时忽略布局抖动产生的滚动事件，避免把待恢复的进度覆盖成 0
-      if (!armed) return;
-      var wait = 180 - (Date.now() - lastPost);
-      if (wait <= 0) {
-        if (scrollTimer) { clearTimeout(scrollTimer); scrollTimer = null; }
-        sendScroll();
-      } else if (!scrollTimer) {
-        // 尾部补偿：停止滚动后仍会上报最终位置
-        scrollTimer = setTimeout(function() { scrollTimer = null; sendScroll(); }, wait);
-      }
-    }
-    window.addEventListener('scroll', onScroll, { passive: true });
-    document.addEventListener('DOMContentLoaded', function() {
-      try {
-        if (/^https?:/i.test(location.protocol)) post({ type: 'rw-ready' });
-      } catch (e) {}
-    });
   } catch (e) {}
 })();"##;
 
@@ -415,7 +383,6 @@ fn build_article_webview(
         );
         let env = pwv.environment();
         let mut token: i64 = 0;
-        let app_h_msg = app_h.clone();
         let _ = core.add_WebResourceRequested(
             &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -447,7 +414,7 @@ fn build_article_webview(
             })),
             &mut token,
         );
-        // 接收页面钩子消息：外链交系统浏览器打开 / 回报滚动进度
+        // 接收页面钩子消息：外链交系统浏览器打开
         let _ = core.add_WebMessageReceived(
             &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -455,33 +422,12 @@ fn build_article_webview(
                 if args.TryGetWebMessageAsString(&mut p).is_ok() {
                     let msg = take_pwstr(p);
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
-                        match v.get("type").and_then(|x| x.as_str()) {
-                            Some("rw-open-external") => {
-                                if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
-                                    if u.starts_with("http://") || u.starts_with("https://") {
-                                        let _ = open::that_detached(u);
-                                    }
+                        if v.get("type").and_then(|x| x.as_str()) == Some("rw-open-external") {
+                            if let Some(u) = v.get("url").and_then(|x| x.as_str()) {
+                                if u.starts_with("http://") || u.starts_with("https://") {
+                                    let _ = open::that_detached(u);
                                 }
                             }
-                            Some("rw-ready") => {
-                                let _ = app_h_msg.emit("web-ready", ());
-                            }
-                            Some("rw-scroll") => {
-                                if let Some(r) = v.get("ratio").and_then(|x| x.as_f64()) {
-                                    let ratio = r.clamp(0.0, 1.0);
-                                    let aid = commands::WEB_ARTICLE_ID
-                                        .load(std::sync::atomic::Ordering::SeqCst);
-                                    if aid > 0 {
-                                        if let Some(st) =
-                                            app_h_msg.try_state::<commands::AppState>()
-                                        {
-                                            let _ = st.db.set_reading_progress(aid, ratio);
-                                        }
-                                    }
-                                    let _ = app_h_msg.emit("web-scroll-progress", ratio);
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -626,7 +572,6 @@ fn main() {
             commands::get_tree,
             commands::get_articles,
             commands::get_article,
-            commands::set_reading_progress,
             commands::set_article_read,
             commands::set_article_starred,
             commands::mark_all_read,
@@ -663,7 +608,6 @@ fn main() {
             commands::web_exit,
             commands::web_bounds,
             commands::web_scroll,
-            commands::web_scroll_restore,
             commands::web_reload,
             commands::adblock_pause,
             commands::shield_popup,

@@ -79,8 +79,6 @@ const state = {
   webShowing: false,  // 子 webview（网页视图）当前是否可见
   webFull: false,     // 专注阅读：隐藏侧栏与文章列表，阅读区占满整行（仅会话内）
   webArticleId: null, // 子 webview 当前加载的文章 id（重复点击当前文章时不做任何动作）
-  pendingWebScroll: 0, // 网页加载完成后要恢复的滚动比例
-  restoringScroll: false, // 纯净模式正在恢复滚动位置（期间不保存进度）
   adblockCount: 0,    // 本次页面已拦截广告请求数
   adblockUrls: [],    // 去重后的已拦截 URL（盾牌点击展示）
   adblockPaused: false,
@@ -621,7 +619,6 @@ function sanitizeHtml(html) {
 async function openArticle(a, row) {
   // 网页视图下重复点击当前文章：不做任何动作
   if (state.settings.reader_web_mode && a.url && state.webArticleId === a.id && state.webShowing) return;
-  stopReaderRestore();
   state.current = a;
   saveSelectionState();
   document.querySelectorAll(".art-row.selected").forEach((n) => n.classList.remove("selected"));
@@ -642,8 +639,7 @@ async function openArticle(a, row) {
     showLoadBar();
     syncWebBounds();
     state.webArticleId = a.id;
-    state.pendingWebScroll = a.reading_progress || 0;
-    invoke("web_show", { url: a.url, feedId: a.feed_id, articleId: a.id })
+    invoke("web_show", { url: a.url, feedId: a.feed_id })
       .then(() => { state.webShowing = true; syncWebBounds(); })
       .catch((e) => { hideLoadBar(); setStatus("网页视图加载失败：" + e); state.webShowing = false; state.webArticleId = null; });
     if (!a.is_read && state.settings.mark_read_on_open) markArticleRead(a, true);
@@ -651,9 +647,10 @@ async function openArticle(a, row) {
     return;
   }
   $("reader-body").style.display = "";
+  $("reader-body").scrollTop = 0;
+  $("article-content").scrollTop = 0;
   hideLoadBar();
   state.webArticleId = null;
-  state.pendingWebScroll = 0;
   if (state.webShowing) {
     state.webShowing = false;
     invoke("web_exit").catch(() => {});
@@ -682,7 +679,6 @@ async function openArticle(a, row) {
   const render = (html) => {
     hideLoadBar();
     $("article-content").innerHTML = sanitizeHtml(html) || "<p>（无正文，点击右上角按钮打开原文链接）</p>";
-    startReaderRestore(a);
   };
 
   // 纯净模式优先显示已缓存的正文提取结果；没有则抓原文提取正文，
@@ -729,80 +725,6 @@ $("article-content").addEventListener("auxclick", (e) => {
   invoke("open_external", { url: href }).catch(() => {});
 });
 
-// 纯净模式滚动位置恢复：图片/字体加载会撑高页面，持续按比例校正直到布局稳定；
-// 用户一旦操作（滚轮/点击/按键）立即停止，避免抢滚动条。恢复期间不写入进度，防止把比例写偏。
-let readerRestoreState = null;
-function stopReaderRestore() {
-  if (readerRestoreState) {
-    clearInterval(readerRestoreState.timer);
-    clearTimeout(readerRestoreState.timeout);
-    try { readerRestoreState.cleanup(); } catch { }
-    readerRestoreState = null;
-  }
-  state.restoringScroll = false;
-}
-function startReaderRestore(a) {
-  stopReaderRestore();
-  const body = $("reader-body");
-  const ratio = Math.max(0, Math.min(1, a.reading_progress || 0));
-  if (ratio <= 0.005) {
-    body.scrollTop = 0;
-    return;
-  }
-  state.restoringScroll = true;
-  const apply = () => {
-    if (!state.current || state.current.id !== a.id) {
-      stopReaderRestore();
-      return;
-    }
-    const max = Math.max(0, body.scrollHeight - body.clientHeight);
-    if (max > 0) {
-      const target = Math.round(max * ratio);
-      if (Math.abs(body.scrollTop - target) > 2) body.scrollTop = target;
-    }
-  };
-  const events = ["wheel", "touchstart", "mousedown", "pointerdown", "keydown"];
-  const opts = { passive: true, capture: true };
-  const cancelOnUser = () => stopReaderRestore();
-  events.forEach((ev) => window.addEventListener(ev, cancelOnUser, opts));
-  const cleanup = () => events.forEach((ev) => window.removeEventListener(ev, cancelOnUser, opts));
-  const timer = setInterval(apply, 80);
-  const timeout = setTimeout(() => stopReaderRestore(), 10000);
-  readerRestoreState = { timer, timeout, cleanup };
-  apply();
-  requestAnimationFrame(apply);
-}
-
-// 纯净模式阅读进度记忆 + 可选滚动自动标已读
-let readerScrollTimer = null;
-$("reader-body").addEventListener("scroll", () => {
-  if (!state.current || !state.settings || state.settings.reader_web_mode) return;
-  if (state.restoringScroll) return;
-  if (!state.current._detailLoaded) return;
-  const a = state.current;
-  const body = $("reader-body");
-  const max = Math.max(0, body.scrollHeight - body.clientHeight);
-  const ratio = max > 0 ? Math.min(1, Math.max(0, body.scrollTop / max)) : 0;
-  a.reading_progress = ratio;
-  clearTimeout(readerScrollTimer);
-  readerScrollTimer = setTimeout(() => {
-    invoke("set_reading_progress", { articleId: a.id, ratio }).catch(() => {});
-  }, 400);
-  if (state.settings.mark_read_on_scroll && ratio >= 0.85 && !a.is_read) markArticleRead(a, true);
-});
-
-// 网页视图滚动进度上报（由子 webview 注入脚本经 Rust 转发，Rust 侧已写入数据库）
-listen("web-scroll-progress", (e) => {
-  const ratio = Number(e.payload);
-  if (!Number.isFinite(ratio)) return;
-  const a = state.current;
-  if (!a || !state.webArticleId || a.id !== state.webArticleId) return;
-  a.reading_progress = Math.min(1, Math.max(0, ratio));
-  if (state.settings && state.settings.mark_read_on_scroll && a.reading_progress >= 0.85 && !a.is_read) {
-    markArticleRead(a, true);
-  }
-});
-
 // ---------- 顶部加载条（叠在文章头部底边，网页导航/全文提取共用） ----------
 let loadBarTimer = null;
 function showLoadBar() {
@@ -816,20 +738,8 @@ function hideLoadBar() {
   loadBarTimer = null;
   $("load-bar").classList.remove("active");
 }
-function restorePendingWebScroll() {
-  if (state.pendingWebScroll > 0.005 && state.webArticleId) {
-    const ratio = state.pendingWebScroll;
-    state.pendingWebScroll = 0;
-    invoke("web_scroll_restore", { ratio }).catch(() => {});
-  }
-}
-// 子页面 DOM 就绪即开始恢复滚动位置（不必等所有字体/图片加载完或 6 秒兜底）
-listen("web-ready", () => restorePendingWebScroll());
 // 子 webview 页面加载完成（含失败）时由 Rust 侧发出
-listen("web-loaded", () => {
-  hideLoadBar();
-  restorePendingWebScroll();
-});
+listen("web-loaded", () => hideLoadBar());
 
 // 滚轮输入兜底：主界面与原生子 webview 各是一个 HWND，部分系统把 WM_MOUSEWHEEL
 // 投递给有焦点的主 webview 而非光标下的子 webview，网页区域会完全滚不动。
@@ -1156,9 +1066,7 @@ function selectNode(node, silent) {
     state.webShowing = false;
     invoke("web_exit").catch(() => {});
   }
-  stopReaderRestore();
   state.webArticleId = null;
-  state.pendingWebScroll = 0;
   $("reader-body").style.display = "";
   updateListTitle();
   updateEmptyState();
@@ -1519,11 +1427,7 @@ function closeModal() {
     _webShownBeforeModal = false;
     state.webShowing = true;
     syncWebBounds();
-    invoke("web_show", {
-      url: state.current.url,
-      feedId: state.current.feed_id,
-      articleId: state.current.id,
-    }).catch(() => {});
+    invoke("web_show", { url: state.current.url, feedId: state.current.feed_id }).catch(() => {});
   }
 }
 
@@ -1640,24 +1544,8 @@ function addFeedModal() {
       infoModal("添加订阅", discoverErrors.length ? discoverErrors.join("\n") : "未发现可用的订阅源。");
       return;
     }
-    // 第二步：与导入 OPML 一致的勾选弹窗（按地址分组显示其子源，默认全选）
-    const sections = discovered.map((d, di) => {
-      let host = "";
-      try { host = new URL(d.url).host; } catch { }
-      return {
-        name: d.site_name || host || d.url,
-        items: d.feeds.map((f, fi) => ({
-          value: `${di}:${fi}`,
-          title: f.title || f.url,
-          subtitle: f.url,
-        })),
-      };
-    });
-    const picked = await pickSourcesModal({
-      title: "选择要添加的订阅源",
-      sections,
-      okLabel: "添加",
-    });
+    // 第二步：勾选弹窗；多源地址像分组一样可展开/收起，单源直接作为同级条目
+    const picked = await pickDiscoveredFeedsModal(discovered);
     if (!picked) {
       setStatus("已取消添加");
       return;
@@ -1708,6 +1596,113 @@ function addFeedModal() {
       infoModal("添加订阅", lines.join("\n\n"));
     }
   };
+}
+
+// 添加订阅发现结果的勾选弹窗：
+// 一个地址发现多个源时显示为可展开/收起的分组（带全选复选框），
+// 只发现一个源的地址直接作为同级条目显示。
+function pickDiscoveredFeedsModal(discovered) {
+  const total = discovered.reduce((n, d) => n + d.feeds.length, 0);
+  const hostOf = (u) => {
+    try { return new URL(u).host || u; } catch { return u; }
+  };
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      closeModal();
+      resolve(result);
+    };
+    let listHtml = "";
+    discovered.forEach((d, di) => {
+      if (d.feeds.length > 1) {
+        const children = d.feeds.map((f, fi) => {
+          const tip = [f.title, f.url].filter(Boolean).join("\n");
+          return `<label class="pick-item pick-child" title="${escapeHtml(tip)}">
+            <input type="checkbox" class="pick-item-cb" value="${di}:${fi}" checked/>
+            <span class="pick-item-main">
+              <span class="pick-item-title">${escapeHtml(f.title || f.url)}</span>
+              <span class="pick-item-sub">${escapeHtml(f.url)}</span>
+            </span>
+          </label>`;
+        }).join("");
+        const name = d.site_name || hostOf(d.url);
+        listHtml += `<div class="pick-group-node">
+          <div class="pick-group-row">
+            <button class="pick-twisty" type="button" title="展开/收起">${icon("chevron")}</button>
+            <input type="checkbox" class="pick-group-cb" checked title="选择/取消该组全部子源"/>
+            <span class="pick-group-name">${escapeHtml(name)}</span>
+            <span class="pick-group-count">${d.feeds.length}</span>
+          </div>
+          <div class="pick-group-children">${children}</div>
+        </div>`;
+      } else {
+        const f = d.feeds[0];
+        const tip = [f.title, f.url].filter(Boolean).join("\n");
+        listHtml += `<label class="pick-item pick-standalone" title="${escapeHtml(tip)}">
+          <input type="checkbox" class="pick-item-cb" value="${di}:0" checked/>
+          <span class="pick-item-main">
+            <span class="pick-item-title">${escapeHtml(f.title || f.url)}</span>
+            <span class="pick-item-sub">${escapeHtml(f.url)}</span>
+          </span>
+        </label>`;
+      }
+    });
+    modal(`<h3>选择要添加的订阅源</h3>
+      <div class="pick-head">
+        <label class="pick-all"><input type="checkbox" id="pick-all" checked/><span>全选</span></label>
+        <span class="pick-count" id="pick-count"></span>
+      </div>
+      <div class="pick-list" id="pick-list">${listHtml}</div>
+      <div class="m-actions">
+        <button class="btn" id="m-cancel">取消</button>
+        <button class="btn primary" id="m-ok">添加</button>
+      </div>`);
+    _modalOnHide = () => finish(null);
+    const allCb = $("pick-all");
+    const itemCbs = [...$("pick-list").querySelectorAll(".pick-item-cb")];
+    const groupNodes = [...$("pick-list").querySelectorAll(".pick-group-node")];
+    const okBtn = $("m-ok");
+    const refresh = () => {
+      const checked = itemCbs.filter((c) => c.checked);
+      $("pick-count").textContent = `已选 ${checked.length} / ${total}`;
+      allCb.checked = total > 0 && checked.length === total;
+      allCb.indeterminate = checked.length > 0 && checked.length < total;
+      for (const node of groupNodes) {
+        const cbs = [...node.querySelectorAll(".pick-item-cb")];
+        const on = cbs.filter((c) => c.checked).length;
+        const gcb = node.querySelector(".pick-group-cb");
+        gcb.checked = on === cbs.length;
+        gcb.indeterminate = on > 0 && on < cbs.length;
+      }
+      okBtn.disabled = checked.length === 0;
+    };
+    allCb.onchange = () => {
+      for (const c of itemCbs) c.checked = allCb.checked;
+      refresh();
+    };
+    for (const c of itemCbs) c.onchange = refresh;
+    for (const node of groupNodes) {
+      const gcb = node.querySelector(".pick-group-cb");
+      gcb.onchange = () => {
+        for (const c of node.querySelectorAll(".pick-item-cb")) c.checked = gcb.checked;
+        refresh();
+      };
+      const row = node.querySelector(".pick-group-row");
+      row.addEventListener("click", (e) => {
+        if (e.target && e.target.closest && e.target.closest("input")) return;
+        node.classList.toggle("collapsed");
+      });
+    }
+    refresh();
+    $("m-cancel").onclick = () => finish(null);
+    okBtn.onclick = () => {
+      const values = itemCbs.filter((c) => c.checked).map((c) => c.value);
+      if (!values.length) return;
+      finish(values);
+    };
+  });
 }
 
 function infoModal(title, text) {
@@ -1822,7 +1817,6 @@ function settingsModal() {
     <div class="m-sep"></div>
     <div class="m-section">阅读</div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-markread" ${s.mark_read_on_open ? "checked" : ""}/> 打开文章时自动标为已读</label></div>
-    <div class="m-row"><label class="m-check"><input type="checkbox" id="m-scrollread" ${s.mark_read_on_scroll ? "checked" : ""}/> 滚动到文章底部时自动标为已读</label></div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-sync" ${s.sync_feed_selection ? "checked" : ""}/> 选中文章时同步选中侧栏订阅源</label></div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-webdark" ${s.web_dark_mode !== false ? "checked" : ""}/> 网页深色模式（跟随应用深色主题启用）</label></div>
     <div class="m-grid"><span class="m-lbl">自动刷新</span><select id="s-interval">${intervalOpts}</select></div>
@@ -1883,7 +1877,6 @@ function settingsModal() {
     s.theme = $("s-theme").value;
     s.accent_index = Number($("s-accent").value);
     s.mark_read_on_open = $("m-markread").checked;
-    s.mark_read_on_scroll = $("m-scrollread").checked;
     s.sync_feed_selection = $("m-sync").checked;
     s.web_dark_mode = $("m-webdark").checked;
     s.refresh_interval_minutes = Number($("s-interval").value);

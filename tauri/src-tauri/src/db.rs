@@ -49,8 +49,6 @@ pub struct Article {
     pub published_at: String,
     pub is_read: bool,
     pub is_starred: bool,
-    /// 阅读滚动进度（0~1，仅单篇详情查询返回真实值，列表为 0）。
-    pub reading_progress: f64,
 }
 
 #[derive(Serialize, Clone)]
@@ -223,11 +221,7 @@ impl Db {
             "CREATE INDEX IF NOT EXISTS idx_articles_feed_pub ON articles(feed_id, published_at DESC);
              CREATE INDEX IF NOT EXISTS idx_articles_read ON articles(is_read);
              CREATE INDEX IF NOT EXISTS idx_articles_starred ON articles(is_starred);
-             CREATE TABLE IF NOT EXISTS reading_progress(
-                article_id INTEGER PRIMARY KEY,
-                scroll_ratio REAL NOT NULL DEFAULT 0,
-                updated_at TEXT DEFAULT '',
-                FOREIGN KEY(article_id) REFERENCES articles(id) ON DELETE CASCADE);",
+             DROP TABLE IF EXISTS reading_progress;",
         )
         .map_err(|e| e.to_string())?;
 
@@ -568,10 +562,8 @@ impl Db {
             .map_err(|e| e.to_string())?;
         let sql = format!(
             "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, '', '',
-                    a.author, a.url, a.published_at, a.is_read, a.is_starred, COALESCE(p.scroll_ratio, 0)
-             FROM articles a
-             LEFT JOIN feeds f ON f.id=a.feed_id
-             LEFT JOIN reading_progress p ON p.article_id=a.id
+                    a.author, a.url, a.published_at, a.is_read, a.is_starred
+             FROM articles a LEFT JOIN feeds f ON f.id=a.feed_id
              WHERE {unread_where}
              ORDER BY a.published_at DESC, a.id DESC LIMIT {limit} OFFSET {offset}"
         );
@@ -592,7 +584,6 @@ impl Db {
                     published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     is_read: r.get::<_, i64>(11)? != 0,
                     is_starred: r.get::<_, i64>(12)? != 0,
-                    reading_progress: r.get::<_, Option<f64>>(13)?.unwrap_or(0.0),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -609,10 +600,9 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, a.content, a.extracted_content,
-                        a.author, a.url, a.published_at, a.is_read, a.is_starred, COALESCE(p.scroll_ratio, 0)
+                        a.author, a.url, a.published_at, a.is_read, a.is_starred
                  FROM articles a
                  LEFT JOIN feeds f ON f.id=a.feed_id
-                 LEFT JOIN reading_progress p ON p.article_id=a.id
                  WHERE a.id=?1",
             )
             .map_err(|e| e.to_string())?;
@@ -631,23 +621,10 @@ impl Db {
                 published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 is_read: r.get::<_, i64>(11)? != 0,
                 is_starred: r.get::<_, i64>(12)? != 0,
-                reading_progress: r.get::<_, Option<f64>>(13)?.unwrap_or(0.0),
             })
         })
         .optional()
         .map_err(|e| e.to_string())
-    }
-
-    pub fn set_reading_progress(&self, article_id: i64, ratio: f64) -> Result<(), String> {
-        let ratio = ratio.clamp(0.0, 1.0);
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO reading_progress(article_id, scroll_ratio, updated_at) VALUES(?1,?2,?3)
-             ON CONFLICT(article_id) DO UPDATE SET scroll_ratio=excluded.scroll_ratio, updated_at=excluded.updated_at",
-            params![article_id, ratio, now_iso()],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
     }
 
     pub fn update_article_extracted_content(&self, id: i64, content: &str) -> Result<(), String> {
