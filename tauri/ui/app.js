@@ -1000,7 +1000,7 @@ function showNodeMenu(kind, id, name, x, y) {
     items.push({ label: "重命名", action: () => promptModal("重命名订阅源", name, async (v) => { await invoke("rename_feed", { id, title: v }); loadTree(); }) });
     items.push({ label: "移动到分组", action: () => moveModal(id) });
     items.push({ sep: true });
-    items.push({ label: "取消订阅", action: () => confirmModal(`确定取消订阅“${name}”吗？该订阅源的文章将一并删除。`, async () => { await invoke("delete_feed", { id }); selectNode({ kind: "all", id: 0, name: "全部文章" }); }) });
+    items.push({ label: "取消订阅", action: () => confirmModal(`确定取消订阅“${name}”吗？该订阅源的文章将一并删除。`, async () => { await invoke("delete_feed", { id }); await loadTree(); selectNode({ kind: "all", id: 0, name: "全部文章" }); }) });
   } else if (kind === "group") {
     const g = groupInfo();
     if (!globalProxy) {
