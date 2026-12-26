@@ -1,0 +1,27 @@
+# .NET build artifacts
+bin/
+obj/
+*.user
+.vs/
+data/
+publish/
+tools/SmokeTest/bin/
+tools/SmokeTest/obj/
+
+# 发版产物（正式存放位置是 GitHub Release 附件）
+ReadWorldDesktop-v*-win-x64.zip
+release-notes-*.json
+
+# ===== Tauri 版 =====
+# 编译产物与脚手架自动生成
+tauri/src-tauri/target/
+tauri/src-tauri/gen/
+# 本机诊断工具（WebScrollTest / AdBlockTest，不入库）
+tools/WebScrollTest/
+tools/AdBlockTest/
+target/
+# 运行数据（调试测试库、图标缓存、WebView2）
+tauri/testdata/
+# 交付产物（单文件 exe，与 publish/ 同性质）
+tauri/dist/
+tauri/debug-run.log

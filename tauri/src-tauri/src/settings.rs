@@ -1,0 +1,164 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// 应用设置。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    pub theme: String,
+    pub accent_index: usize,
+    pub refresh_interval_minutes: i64,
+    pub mark_read_on_open: bool,
+    pub reader_font_size: f64,
+    pub minimize_to_tray: bool,
+    pub new_article_notify: bool,
+    pub proxy_address: String,
+    pub proxy_enabled: bool,
+    pub block_ads: bool,
+    /// 网页视图隐藏网页内的固定/悬浮浮框（弹窗、悬浮工具条等）
+    pub hide_floaters: bool,
+    pub sidebar_width: f64,
+    pub list_width: f64,
+    pub sidebar_visible: bool,
+    pub sync_feed_selection: bool,
+    pub reader_web_mode: bool,
+    /// 显示/隐藏侧栏快捷键（如 Ctrl+B、F2；空 = 未设置）。
+    pub sidebar_hotkey: String,
+    /// 窗口位置记忆（None = 首次启动交给系统居中）。
+    pub window_left: Option<f64>,
+    pub window_top: Option<f64>,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub window_maximized: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        AppSettings {
+            theme: "浅色".into(),
+            accent_index: 0,
+            refresh_interval_minutes: 30,
+            mark_read_on_open: true,
+            reader_font_size: 15.0,
+            minimize_to_tray: false,
+            new_article_notify: true,
+            proxy_address: String::new(),
+            proxy_enabled: false,
+            block_ads: true,
+            hide_floaters: true,
+            sidebar_width: 260.0,
+            list_width: 340.0,
+            sidebar_visible: true,
+            sync_feed_selection: true,
+            reader_web_mode: true,
+            sidebar_hotkey: "Ctrl+B".into(),
+            window_left: None,
+            window_top: None,
+            window_width: 1200.0,
+            window_height: 780.0,
+            window_maximized: false,
+        }
+    }
+}
+
+pub fn settings_path() -> PathBuf {
+    super::db::data_dir().join("settings.json")
+}
+
+pub fn load() -> AppSettings {
+    let path = settings_path();
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(s) = serde_json::from_str::<AppSettings>(&text) {
+            return s;
+        }
+    }
+    AppSettings::default()
+}
+
+pub fn save(settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_values() {
+        let s = AppSettings::default();
+        assert_eq!(s.theme, "浅色");
+        assert_eq!(s.accent_index, 0);
+        assert_eq!(s.refresh_interval_minutes, 30);
+        assert!(s.mark_read_on_open);
+        assert_eq!(s.reader_font_size, 15.0);
+        assert!(!s.minimize_to_tray);
+        assert!(s.new_article_notify);
+        assert!(s.proxy_address.is_empty());
+        assert!(!s.proxy_enabled);
+        assert!(s.block_ads);
+        assert!(s.hide_floaters);
+        assert_eq!(s.sidebar_width, 260.0);
+        assert_eq!(s.list_width, 340.0);
+        assert!(s.sidebar_visible);
+        assert!(s.sync_feed_selection);
+        assert!(s.reader_web_mode);
+        assert_eq!(s.sidebar_hotkey, "Ctrl+B");
+        assert!(s.window_left.is_none() && s.window_top.is_none());
+        assert_eq!(s.window_width, 1200.0);
+        assert_eq!(s.window_height, 780.0);
+        assert!(!s.window_maximized);
+    }
+
+    #[test]
+    fn empty_json_fills_defaults() {
+        let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s, AppSettings::default());
+    }
+
+    #[test]
+    fn json_roundtrip_preserves_all_fields() {
+        let s = AppSettings {
+            theme: "深色".into(),
+            accent_index: 3,
+            refresh_interval_minutes: 10,
+            mark_read_on_open: false,
+            reader_font_size: 18.5,
+            minimize_to_tray: true,
+            new_article_notify: false,
+            proxy_address: "http://127.0.0.1:7890".into(),
+            proxy_enabled: true,
+            block_ads: false,
+            hide_floaters: false,
+            sidebar_width: 300.0,
+            list_width: 380.0,
+            sidebar_visible: false,
+            sync_feed_selection: false,
+            reader_web_mode: false,
+            sidebar_hotkey: "Alt+Q".into(),
+            window_left: Some(12.5),
+            window_top: Some(48.0),
+            window_width: 1440.0,
+            window_height: 900.0,
+            window_maximized: true,
+        };
+        let text = serde_json::to_string(&s).unwrap();
+        let back: AppSettings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn partial_json_uses_defaults_for_missing() {
+        let s: AppSettings = serde_json::from_str(r#"{"theme":"深色","accent_index":2}"#).unwrap();
+        assert_eq!(s.theme, "深色");
+        assert_eq!(s.accent_index, 2);
+        // 未写出的字段落默认值
+        assert_eq!(s.refresh_interval_minutes, 30);
+        assert_eq!(s.sidebar_hotkey, "Ctrl+B");
+        assert!(s.window_left.is_none());
+    }
+}

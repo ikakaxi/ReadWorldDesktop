@@ -1,0 +1,48 @@
+[package]
+name = "readworld"
+version = "0.6.0"
+edition = "2021"
+description = "Read World - RSS 阅读器（Tauri 版）"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["devtools", "tray-icon", "image-ico", "unstable"] }
+tauri-plugin-notification = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", features = ["gzip"] }
+feed-rs = "2"
+scraper = "0.23"
+lol_html = "1"
+chrono = "0.4"
+open = "5"
+base64 = "0.22"
+encoding_rs = "0.8"
+regex = "1"
+url = "2"
+rfd = "0.15"
+quick-xml = "0.41"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+adblock = "0.10"
+# rmp 0.8.15 把 read_data_* 改成了 trait 方法，与 rmp-serde 0.15.5 不兼容，钉在 0.8.14
+rmp = "=0.8.14"
+
+[target.'cfg(windows)'.dependencies]
+# 直接访问 WebView2 COM 接口：全量请求拦截
+webview2-com = "0.39"
+windows-core = "0.62"
+# 盾牌原生菜单右对齐弹出（Win32 TrackPopupMenu，muda 的 popup_at 只有左对齐会溢出屏幕）
+windows = { version = "0.62", features = [
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Graphics_Gdi",
+  "Win32_Foundation",
+] }
+
+[profile.release]
+strip = true
+lto = false
+codegen-units = 16

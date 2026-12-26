@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Read World</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header id="toolbar" data-tauri-drag-region>
+    <button class="icon-btn" id="btn-sidebar" title="显示 / 隐藏侧栏"></button>
+    <div id="toolbar-title" data-tauri-drag-region>Read World</div>
+    <div id="toolbar-spacer" data-tauri-drag-region></div>
+    <div class="mode-seg" id="mode-seg">
+      <button id="chip-web" title="网页视图（全局生效，重启后保留）">网页</button>
+      <button id="chip-text" title="文本视图（全局生效，重启后保留）">文本</button>
+    </div>
+    <button class="tool-btn" id="btn-opml" title="导入 / 导出 OPML">导入 / 导出</button>
+    <button class="icon-btn" id="btn-settings" title="设置"></button>
+    <div id="win-controls">
+      <button class="win-btn" id="btn-min" title="最小化"></button>
+      <button class="win-btn" id="btn-max" title="最大化"></button>
+      <button class="win-btn win-close" id="btn-close" title="关闭"></button>
+    </div>
+  </header>
+
+  <div id="app">
+    <aside id="sidebar">
+      <div class="side-label">筛选</div>
+      <div id="filter-nodes"></div>
+      <div class="side-label row">
+        <span>订阅源</span>
+        <button class="icon-btn" id="add-btn" title="添加订阅源 / 分组"></button>
+      </div>
+      <div id="feed-tree"></div>
+    </aside>
+
+    <div class="splitter" id="split-1"></div>
+
+    <section id="list-pane">
+      <div id="list-header">
+        <div id="list-title">全部文章</div>
+        <div id="search-box">
+          <span id="search-icon"></span>
+          <input id="search-input" type="text" placeholder="搜索文章…" />
+        </div>
+      </div>
+      <div id="article-list"></div>
+    </section>
+
+    <div class="splitter" id="split-2"></div>
+
+    <section id="reader">
+      <div id="reader-header" style="display:none">
+        <div id="reader-titleblock">
+          <div id="reader-title"></div>
+          <div id="reader-meta"></div>
+        </div>
+        <div id="reader-actions">
+          <button class="icon-btn" id="btn-star" title="收藏"></button>
+          <button class="icon-btn" id="btn-read" title="已读/未读"></button>
+          <button class="icon-btn" id="btn-open-web" title="在浏览器中打开原文"></button>
+          <button class="icon-btn" id="btn-copy" title="复制链接"></button>
+          <button class="icon-btn" id="btn-retry" title="刷新：网页视图重载页面，文章视图重新提取全文"></button>
+          <button class="float-toggle on" id="btn-hide-float" title="隐藏浮框">隐藏浮框</button>
+          <div class="action-sep" id="adblock-sep" style="display:none"></div>
+          <button class="icon-btn adblock-shield" id="btn-adblock" style="display:none"></button>
+        </div>
+        <div id="load-bar"></div>
+      </div>
+      <div id="reader-body">
+        <div class="reader-empty" id="reader-empty">
+          <div class="big" id="empty-icon"></div>
+          <div class="t1" id="empty-title">暂无文章</div>
+          <div class="t2" id="empty-desc">左侧选择订阅源，或点击"添加订阅源"订阅你喜欢的网站</div>
+        </div>
+        <div id="article-container" style="display:none">
+          <div class="article" id="article-content"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <footer id="statusbar">
+    <span id="status-text">就绪</span>
+    <span id="status-refresh">
+      <span id="unread-total">0 条未读</span>
+      <button class="icon-btn" id="btn-refresh-all" title="刷新全部订阅源"></button>
+    </span>
+  </footer>
+
+  <div class="modal-overlay" id="modal-overlay">
+    <div class="modal" id="modal-body"></div>
+  </div>
+  <div id="ctx-menu-backdrop"></div>
+  <div id="ctx-menu"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
