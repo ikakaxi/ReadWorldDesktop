@@ -1542,8 +1542,22 @@ function addFeedModal() {
       return;
     }
     const pickedSet = new Set(picked);
+    // 记录每个地址勾选的子源（供添加与失败重试使用）
+    const contexts = [];
+    for (let di = 0; di < discovered.length; di++) {
+      const d = discovered[di];
+      const chosen = d.feeds.filter((_, fi) => pickedSet.has(`${di}:${fi}`));
+      if (!chosen.length) continue;
+      contexts.push({
+        url: d.url,
+        siteName: d.site_name || "",
+        asGroup: d.feeds.length > 1,
+        feeds: chosen,
+      });
+    }
     let added = 0, skipped = 0;
-    const failedTitles = [];
+    let failedTitles = [];
+    let failedContexts = [];
     const setLoading = (text) => {
       const el = document.getElementById("pick-loading-text");
       if (el) el.textContent = text;
@@ -1551,50 +1565,124 @@ function addFeedModal() {
     };
     // 第三步：只添加勾选的子源；弹框保持打开并显示加载提示，完成后关闭
     try {
-      for (let di = 0; di < discovered.length; di++) {
-        const d = discovered[di];
-        const chosen = d.feeds.filter((_, fi) => pickedSet.has(`${di}:${fi}`));
-        if (!chosen.length) continue;
-        const asGroup = d.feeds.length > 1;
-        setLoading(`正在添加订阅源（${di + 1}/${discovered.length}）：${d.site_name || d.url}…`);
-        try {
-          const res = await invoke("add_selected_feeds", {
-            url: d.url,
-            groupId,
-            customName,
-            siteName: d.site_name || null,
-            asGroup,
-            feeds: chosen,
-          });
-          added += Number(res.added) || 0;
-          skipped += Number(res.skipped) || 0;
-          for (const f of (res.failed || [])) failedTitles.push(f);
-        } catch (e) {
-          if (String(e).includes("已存在")) {
-            skipped += chosen.length;
-          } else {
-            failedTitles.push(`${d.site_name || d.url}：${e}`);
-          }
-        }
-      }
+      const res = await runAddSelected(contexts, groupId, customName, setLoading);
+      added = res.added;
+      skipped = res.skipped;
+      failedTitles = res.failedTitles;
+      failedContexts = res.failedContexts;
     } finally {
       _modalLocked = false;
       closeModal();
     }
     await loadTree();
-    loadArticles();
-    if (added === 0 && skipped > 0 && failedTitles.length === 0 && discoverErrors.length === 0) {
+    await loadArticles();
+    if (added === 0 && skipped > 0 && failedTitles.length === 0 && failedContexts.length === 0 && discoverErrors.length === 0) {
       setStatus("所选订阅源均已存在");
       infoModal("添加订阅", "所选订阅源均已存在。");
       return;
     }
     const failedCount = failedTitles.length + discoverErrors.length;
     setStatus(`添加完成：新增 ${added} 个订阅源${skipped ? `，跳过 ${skipped} 个已存在` : ""}${failedCount ? `，失败 ${failedCount} 个` : ""}`);
-    if (failedCount > 0) {
-      const lines = [];
-      if (failedTitles.length) lines.push("以下订阅源添加失败：\n" + failedTitles.join("\n"));
-      if (discoverErrors.length) lines.push("以下地址发现失败：\n" + discoverErrors.join("\n"));
-      infoModal("添加订阅", lines.join("\n\n"));
+    if (failedContexts.length || discoverErrors.length) {
+      showAddFailedModal({ failedTitles, failedContexts, discoverErrors, groupId, customName });
+    }
+  };
+}
+
+// 逐批调用 add_selected_feeds，返回汇总结果与可重试的失败上下文
+async function runAddSelected(contexts, groupId, customName, setProgress) {
+  let added = 0, skipped = 0;
+  const failedContexts = [];
+  const failedTitles = [];
+  for (let i = 0; i < contexts.length; i++) {
+    const c = contexts[i];
+    if (setProgress) setProgress(`正在添加订阅源（${i + 1}/${contexts.length}）：${c.siteName || c.url}…`);
+    try {
+      const res = await invoke("add_selected_feeds", {
+        url: c.url,
+        groupId,
+        customName,
+        siteName: c.siteName || null,
+        asGroup: c.asGroup,
+        feeds: c.feeds,
+      });
+      added += Number(res.added) || 0;
+      skipped += Number(res.skipped) || 0;
+      const fl = res.failed || [];
+      if (fl.length) {
+        const failedFeeds = c.feeds.filter((f) => {
+          const disp = (f.title || "").trim() || f.url;
+          return fl.includes(disp);
+        });
+        failedContexts.push({ ...c, feeds: failedFeeds.length ? failedFeeds : c.feeds });
+        failedTitles.push(...fl);
+      }
+    } catch (e) {
+      if (String(e).includes("已存在")) {
+        skipped += c.feeds.length;
+      } else {
+        failedTitles.push(`${c.siteName || c.url}：${e}`);
+        failedContexts.push(c);
+      }
+    }
+  }
+  return { added, skipped, failedContexts, failedTitles };
+}
+
+// 添加失败弹窗：显示失败明细并提供「重试」按钮（只重试失败的订阅源）
+function showAddFailedModal({ failedTitles, failedContexts, discoverErrors, groupId, customName }) {
+  const lines = [];
+  if (failedTitles.length) lines.push("以下订阅源添加失败：\n" + failedTitles.join("\n"));
+  if (discoverErrors.length) lines.push("以下地址发现失败：\n" + discoverErrors.join("\n"));
+  const canRetry = failedContexts.length > 0;
+  modal(`<h3>添加订阅</h3>
+    <div style="font-size:13.5px;line-height:1.6;white-space:pre-wrap">${escapeHtml(lines.join("\n\n"))}</div>
+    <div class="pick-loading" id="add-retry-loading" style="display:none">
+      <span class="pick-spinner"></span>
+      <span id="add-retry-text"></span>
+    </div>
+    <div class="m-actions">
+      <button class="btn" id="m-close">${canRetry ? "关闭" : "确定"}</button>
+      ${canRetry ? `<button class="btn primary" id="m-retry">重试</button>` : ""}
+    </div>`);
+  $("m-close").onclick = closeModal;
+  const retryBtn = $("m-retry");
+  if (!retryBtn) return;
+  retryBtn.onclick = async () => {
+    if (_modalLocked) return;
+    _modalLocked = true;
+    retryBtn.disabled = true;
+    $("m-close").disabled = true;
+    $("add-retry-loading").style.display = "flex";
+    const setText = (text) => {
+      const el = $("add-retry-text");
+      if (el) el.textContent = text.replace("正在添加", "正在重试");
+      setStatus(text.replace("正在添加", "正在重试"));
+    };
+    let res = null;
+    try {
+      res = await runAddSelected(failedContexts, groupId, customName, setText);
+    } finally {
+      _modalLocked = false;
+    }
+    await loadTree();
+    await loadArticles();
+    if (res.failedContexts.length || discoverErrors.length) {
+      const remain = res.failedTitles.length + discoverErrors.length;
+      setStatus(`重试完成：新增 ${res.added} 个订阅源${res.skipped ? `，跳过 ${res.skipped} 个` : ""}，仍失败 ${remain} 个`);
+      showAddFailedModal({
+        failedTitles: res.failedTitles,
+        failedContexts: res.failedContexts,
+        discoverErrors,
+        groupId,
+        customName,
+      });
+    } else {
+      closeModal();
+      setStatus(`重试完成：新增 ${res.added} 个订阅源${res.skipped ? `，跳过 ${res.skipped} 个已存在` : ""}`);
+      if (res.added === 0 && res.skipped > 0) {
+        infoModal("添加订阅", "所选订阅源均已存在。");
+      }
     }
   };
 }
