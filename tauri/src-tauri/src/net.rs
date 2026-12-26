@@ -75,12 +75,30 @@ pub fn decode_bytes(bytes: &[u8], content_type: &str) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn fmt_reqwest_error(e: reqwest::Error) -> String {
+    let mut msg = e.to_string();
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        let part = s.to_string();
+        if !part.is_empty() && !msg.contains(&part) {
+            msg.push_str(": ");
+            msg.push_str(&part);
+        }
+        src = s.source();
+    }
+    msg
+}
+
 /// 抓取 URL 返回（解码文本，Content-Type，最终 URL）。
 pub async fn get_text(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<(String, String, String), String> {
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(fmt_reqwest_error)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
@@ -91,7 +109,7 @@ pub async fn get_text(
         .unwrap_or("")
         .to_string();
     let final_url = resp.url().to_string();
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let bytes = resp.bytes().await.map_err(fmt_reqwest_error)?;
     Ok((decode_bytes(&bytes, &ct), ct, final_url))
 }
 

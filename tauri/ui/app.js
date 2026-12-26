@@ -1610,12 +1610,13 @@ async function runAddSelected(contexts, groupId, customName, setProgress) {
       skipped += Number(res.skipped) || 0;
       const fl = res.failed || [];
       if (fl.length) {
-        const failedFeeds = c.feeds.filter((f) => {
-          const disp = (f.title || "").trim() || f.url;
-          return fl.includes(disp);
-        });
+        const failedUrls = new Set(fl.map((x) => x.url));
+        const failedFeeds = c.feeds.filter((f) => failedUrls.has(f.url));
         failedContexts.push({ ...c, feeds: failedFeeds.length ? failedFeeds : c.feeds });
-        failedTitles.push(...fl);
+        for (const x of fl) {
+          if (typeof x === "string") failedTitles.push(x);
+          else failedTitles.push(x.reason ? `${x.title}：${x.reason}` : x.title);
+        }
       }
     } catch (e) {
       if (String(e).includes("已存在")) {

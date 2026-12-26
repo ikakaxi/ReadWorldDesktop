@@ -242,10 +242,49 @@ pub struct DiscoveredSite {
 }
 
 #[derive(Serialize, Clone)]
+pub struct FailedFeed {
+    pub title: String,
+    pub url: String,
+    pub reason: String,
+}
+
+#[derive(Serialize, Clone)]
 pub struct AddFeedsResult {
     pub added: i64,
     pub skipped: i64,
-    pub failed: Vec<String>,
+    pub failed: Vec<FailedFeed>,
+}
+
+/// 把底层抓取/解析错误归类成简短中文原因，显示在失败提示里。
+fn friendly_feed_error(e: &str) -> String {
+    let lower = e.to_lowercase();
+    if lower.contains("dns")
+        || lower.contains("lookup")
+        || lower.contains("resolve")
+        || lower.contains("name or service not known")
+        || lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+        || lower.contains("11001")
+        || e.contains("不知道这样的主机")
+    {
+        "域名无法解析".into()
+    } else if lower.contains("timed out") || lower.contains("timeout") || e.contains("超时") {
+        "请求超时".into()
+    } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        "证书或 TLS 握手失败".into()
+    } else if lower.contains("connection refused") {
+        "连接被拒绝".into()
+    } else if lower.contains("connection reset") {
+        "连接被重置".into()
+    } else if let Some(code) = e.strip_prefix("HTTP ") {
+        format!("服务器返回 HTTP {}", code.trim())
+    } else if e.contains("不是有效") || e.contains("解析失败") {
+        "不是有效的 RSS/Atom 订阅源".into()
+    } else if lower.contains("redirect") || e.contains("重定向") {
+        "重定向过多或异常".into()
+    } else {
+        "网络请求失败".into()
+    }
 }
 
 /// 第一步：抓取网页地址，发现其下的订阅源候选（只返回标题/地址，不写库）。
@@ -323,7 +362,7 @@ pub async fn add_selected_feeds(
     }
     let mut pending: Vec<(net::ParsedFeedData, String, String, String)> = Vec::new();
     let mut skipped = 0i64;
-    let mut failed: Vec<String> = Vec::new();
+    let mut failed: Vec<FailedFeed> = Vec::new();
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (item, r) in ordered.into_iter().flatten() {
         let display = if item.title.trim().is_empty() {
@@ -350,12 +389,21 @@ pub async fn add_selected_feeds(
                 }
                 pending.push((parsed, feed_url, site_url, display));
             }
-            Err(_) => failed.push(display),
+            Err(e) => failed.push(FailedFeed {
+                title: display,
+                url: item.url.clone(),
+                reason: friendly_feed_error(&e),
+            }),
         }
     }
     if pending.is_empty() {
         if !failed.is_empty() {
-            return Err(format!("添加失败：{}", failed.join("、")));
+            let list = failed
+                .iter()
+                .map(|f| format!("{}（{}）", f.title, f.reason))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(format!("添加失败：{}", list));
         }
         return Err("该订阅源已存在。".into());
     }
