@@ -351,11 +351,14 @@ impl Db {
     }
 
     pub fn delete_group(&self, id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute_batch(&format!(
-            "UPDATE feeds SET group_id=NULL WHERE group_id={id}; DELETE FROM groups WHERE id={id};"
-        ))
-        .map_err(|e| e.to_string())?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        // 删除分组时一并删除组内订阅源（文章由外键级联删除）
+        tx.execute("DELETE FROM feeds WHERE group_id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM groups WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 

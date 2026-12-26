@@ -1372,26 +1372,9 @@ function deleteGroupModal(id, name) {
   const feeds = g ? g.children || [] : [];
   if (feeds.length === 0) {
     confirmModal(`确定删除分组“${name}”吗？`, finishDelete);
-    return;
+  } else {
+    confirmModal(`确定删除分组“${name}”吗？组内的 ${feeds.length} 个订阅源及其文章将一并删除。`, finishDelete);
   }
-  const opts = (state.tree.groups || [])
-    .filter((x) => x.id !== id)
-    .sort((a, b) => (b.is_default ? 1 : 0) - (a.is_default ? 1 : 0))
-    .map((x) => `<option value="${x.id}">${escapeHtml(x.name)}</option>`)
-    .join("");
-  modal(`<h3>删除分组</h3>
-    <div style="font-size:13.5px;line-height:1.6">「${escapeHtml(name)}」里有 ${feeds.length} 个订阅源，移动到：</div>
-    <div class="m-row"><select id="m-group">${opts}</select></div>
-    <div class="m-actions"><button class="btn" id="m-cancel">取消</button><button class="btn primary" id="m-ok">删除</button></div>`);
-  $("m-cancel").onclick = closeModal;
-  $("m-ok").onclick = async () => {
-    const targetId = Number($("m-group").value);
-    closeModal();
-    for (const f of feeds) {
-      await invoke("move_feed", { id: f.id, groupId: targetId });
-    }
-    await finishDelete();
-  };
 }
 
 // ---------- 弹窗 ----------
@@ -1632,7 +1615,10 @@ function pickDiscoveredFeedsModal(discovered) {
           <div class="pick-group-row">
             <button class="pick-twisty" type="button" title="展开/收起">${icon("chevron")}</button>
             <input type="checkbox" class="pick-group-cb" checked title="选择/取消该组全部子源"/>
-            <span class="pick-group-name">${escapeHtml(name)}</span>
+            <span class="pick-group-main">
+              <span class="pick-group-name">${escapeHtml(name)}</span>
+              <span class="pick-group-sub">${escapeHtml(d.url)}</span>
+            </span>
             <span class="pick-group-count">${d.feeds.length}</span>
           </div>
           <div class="pick-group-children">${children}</div>
