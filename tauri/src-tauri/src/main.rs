@@ -170,6 +170,7 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
     if (/(^|[^a-z])(nav|navbar|navigation|menu|menubar|tabbar|tabs|footer|header|breadcrumb)([^a-z]|$)/.test(s)) return true;
     try {
       if (el.tagName === 'NAV' || el.tagName === 'HEADER' || el.tagName === 'FOOTER') return true;
+      if (el.getAttribute('role') === 'navigation') return true;
       if (el.querySelector('nav')) return true;
       if (el.querySelectorAll('a[href]').length >= 3) return true;
       if (el.querySelector('[role="navigation"],[role="menu"],[role="menubar"],[role="tablist"]')) return true;
@@ -191,7 +192,7 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
       if (tag === 'HTML' || tag === 'BODY' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'META' || tag === 'HEAD') continue;
       if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'ASIDE') continue;
       var role = el.getAttribute('role') || '';
-      if (role === 'navigation' || role === 'banner' || role === 'contentinfo' || role === 'complementary') continue;
+      if (role === 'banner' || role === 'contentinfo' || role === 'complementary') continue;
       var cs;
       try { cs = window.getComputedStyle(el); } catch (e) { continue; }
       var pos = cs.position;
@@ -214,7 +215,12 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
           try { txt = (el.innerText || '').trim(); } catch (e) {}
           var hasFrame = false;
           try { hasFrame = !!el.querySelector('iframe'); } catch (e) {}
-          if (el.querySelector('article,main') || txt.length > 30 || hasFrame) {
+          var linkCount = 0;
+          try { linkCount = el.querySelectorAll('a[href]').length; } catch (e) {}
+          // 导航角色的少量链接浮卡（如“上一篇/下一篇”）不属于订阅墙/模态框，继续隐藏；
+          // 链接较多的大菜单保留，避免破坏交互
+          var isNavCard = role === 'navigation' && linkCount < 4;
+          if (!isNavCard && (el.querySelector('article,main') || txt.length > 30 || hasFrame)) {
             el.setAttribute(KEEP, '1');
             continue;
           }
@@ -242,6 +248,9 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
   if (document.documentElement) boot();
   document.addEventListener('DOMContentLoaded', function(){ boot(); schedule(); });
   window.addEventListener('load', schedule);
+  // 滚动/缩放时页面可能动态把浮动导航卡片等设为 fixed 并显示，需重新扫描
+  window.addEventListener('scroll', schedule, { passive: true });
+  window.addEventListener('resize', schedule, { passive: true });
   setTimeout(schedule, 300);
   setTimeout(schedule, 1200);
   setTimeout(schedule, 3000);
