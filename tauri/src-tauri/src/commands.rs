@@ -196,6 +196,12 @@ pub fn get_article(state: tauri::State<AppState>, id: i64) -> Result<Option<db::
     state.db.get_article(id)
 }
 
+/// 记录当前设备上最近一次打开阅读该文章的时间，供「最近阅读」筛选使用。
+#[tauri::command]
+pub fn touch_article_read(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
+    state.db.touch_article_read(id)
+}
+
 #[tauri::command]
 pub fn set_article_read(
     app: tauri::AppHandle,

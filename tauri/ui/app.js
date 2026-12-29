@@ -17,6 +17,7 @@ const ICONS = {
   layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 12 12 17 22 12"/><polyline points="2 17 12 22 22 17"/>',
   unread: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/>',
   bookmark: '<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>',
+  history: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/>',
   inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
   external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
   eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
@@ -379,6 +380,7 @@ function renderTree() {
   const filters = $("filter-nodes");
   filters.innerHTML = "";
   filters.appendChild(nodeEl({ kind: "all", id: 0, name: "全部文章", iconHtml: `<span class="n-icon">${icon("layers")}</span>` }));
+  filters.appendChild(nodeEl({ kind: "recent", id: 0, name: "最近阅读", iconHtml: `<span class="n-icon">${icon("history")}</span>` }));
   filters.appendChild(nodeEl({ kind: "unread", id: 0, name: "未读", iconHtml: `<span class="n-icon">${icon("unread")}</span>` }));
   filters.appendChild(nodeEl({ kind: "starred", id: 0, name: "收藏", iconHtml: `<span class="n-icon">${icon("bookmark")}</span>` }));
 
@@ -429,7 +431,7 @@ async function loadIcon(f) {
 async function loadTree() {
   state.tree = await invoke("get_tree");
   // 确保当前选中节点仍存在
-  if (state.selected.kind !== "all" && state.selected.kind !== "unread" && state.selected.kind !== "starred" && state.selected.kind !== "feed-sync") {
+  if (state.selected.kind !== "all" && state.selected.kind !== "unread" && state.selected.kind !== "recent" && state.selected.kind !== "starred" && state.selected.kind !== "feed-sync") {
     const exists =
       state.tree.feeds.some((f) => state.selected.kind === "feed" && f.id === state.selected.id) ||
       state.tree.groups.some((g) => state.selected.kind === "group" && g.id === state.selected.id);
@@ -487,6 +489,9 @@ function updateEmptyState() {
     } else if (s.kind === "unread") {
       title = "暂无未读文章";
       desc = "所有文章都已读完";
+    } else if (s.kind === "recent") {
+      title = "暂无最近阅读";
+      desc = "打开阅读过的文章会显示在这里（最多 10 条）";
     } else if (s.kind === "starred") {
       title = "暂无收藏文章";
       desc = "在文章顶部点击收藏按钮即可加入收藏";
@@ -616,9 +621,19 @@ function sanitizeHtml(html) {
   return div.innerHTML;
 }
 
-async function openArticle(a, row) {
+function recordArticleRead(a) {
+  if (!a || !a.id) return;
+  invoke("touch_article_read", { id: a.id })
+    .then(() => {
+      if (state.selected.kind === "recent") loadArticles();
+    })
+    .catch(() => {});
+}
+
+async function openArticle(a, row, opts = {}) {
   // 网页视图下重复点击当前文章：不做任何动作
   if (state.settings.reader_web_mode && a.url && state.webArticleId === a.id && state.webShowing) return;
+  const record = opts.record !== false;
   state.current = a;
   saveSelectionState();
   document.querySelectorAll(".art-row.selected").forEach((n) => n.classList.remove("selected"));
@@ -642,6 +657,7 @@ async function openArticle(a, row) {
     invoke("web_show", { url: a.url, feedId: a.feed_id })
       .then(() => { state.webShowing = true; syncWebBounds(); })
       .catch((e) => { hideLoadBar(); setStatus("网页视图加载失败：" + e); state.webShowing = false; state.webArticleId = null; });
+    if (record) recordArticleRead(a);
     if (!a.is_read && state.settings.mark_read_on_open) markArticleRead(a, true);
     if (state.settings.sync_feed_selection) syncSelectFeed(a.feed_id);
     return;
@@ -656,7 +672,8 @@ async function openArticle(a, row) {
     invoke("web_exit").catch(() => {});
   }
 
-  // 打开即标已读 / 同步选中侧栏订阅源
+  // 记录最近阅读时间 / 打开即标已读 / 同步选中侧栏订阅源
+  if (record) recordArticleRead(a);
   if (!a.is_read && state.settings.mark_read_on_open) markArticleRead(a, true);
   if (state.settings.sync_feed_selection) syncSelectFeed(a.feed_id);
 
@@ -1238,7 +1255,12 @@ $("ctx-menu-backdrop").addEventListener("contextmenu", (e) => {
 });
 document.addEventListener("click", hideMenu);
 document.addEventListener("contextmenu", (e) => {
-  if (!e.target.closest(".node") && !e.target.closest("#article-list")) hideMenu();
+  const t = e.target;
+  // 仅订阅源/分组节点和文章列表有自定义右键菜单；其余区域（筛选节点、侧栏空白、工具栏等）收起旧菜单
+  if (!t.closest('.node[data-kind="feed"], .node[data-kind="group"], #article-list')) hideMenu();
+  // 屏蔽主界面 WebView 默认右键菜单（返回/刷新/打印等）；输入框保留系统菜单以便复制粘贴
+  const editable = !!t.closest("input, textarea, select") || t.isContentEditable;
+  if (!editable) e.preventDefault();
 });
 
 function showNodeMenu(kind, id, name, x, y) {
@@ -1268,7 +1290,7 @@ function showNodeMenu(kind, id, name, x, y) {
     if (!cur || !cur.url || !state.settings || !state.settings.reader_web_mode) return;
     if (!matchFeed(cur.feed_id)) return;
     state.webArticleId = null;
-    openArticle(cur);
+    openArticle(cur, null, { record: false });
   };
   const toggleFeedProxy = () => {
     const f = feedInfo();
@@ -2132,7 +2154,7 @@ async function setReaderMode(web) {
   state.settings.reader_web_mode = web;
   applyReaderModeUI();
   await saveSettings();
-  if (state.current) openArticle(state.current);
+  if (state.current) openArticle(state.current, null, { record: false });
 }
 $("chip-web").addEventListener("click", () => setReaderMode(true));
 $("chip-text").addEventListener("click", () => setReaderMode(false));
@@ -2518,6 +2540,8 @@ async function init() {
     if (g) restored = { kind: "group", id: g.id, name: g.name };
   } else if (savedKind === "unread") {
     restored = { kind: "unread", id: 0, name: "未读" };
+  } else if (savedKind === "recent") {
+    restored = { kind: "recent", id: 0, name: "最近阅读" };
   } else if (savedKind === "starred") {
     restored = { kind: "starred", id: 0, name: "收藏" };
   }
@@ -2540,7 +2564,7 @@ async function init() {
   }
   if (restoredArticle) {
     const row = document.querySelector(`.art-row[data-id="${restoredArticle.id}"]`);
-    openArticle(restoredArticle, row);
+    openArticle(restoredArticle, row, { record: false });
   } else if (savedArticleId) {
     state.settings.last_article_id = 0;
     saveSelectionState();
@@ -2563,6 +2587,7 @@ function articleInScope(a, node) {
   if (isScopeUnreadOnly(kind, id) && a.is_read) return false;
   if (kind === "all") return true;
   if (kind === "unread") return !a.is_read;
+  if (kind === "recent") return !!a.read_at;
   if (kind === "starred") return !!a.is_starred;
   if (kind === "feed") return a.feed_id === id;
   if (kind === "group") {

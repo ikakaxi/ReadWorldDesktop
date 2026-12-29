@@ -262,6 +262,8 @@ pub struct Article {
     pub published_at: String,
     pub is_read: bool,
     pub is_starred: bool,
+    /// 本机最近一次打开阅读的时间（UTC ISO，'' 表示未曾打开；不参与跨设备同步）
+    pub read_at: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -275,7 +277,7 @@ pub struct ArticlePage {
 
 #[derive(Deserialize, Clone)]
 pub struct ArticleScope {
-    /// all | unread | starred | feed | group
+    /// all | unread | starred | recent | feed | group
     pub kind: String,
     pub id: i64,
 }
@@ -376,6 +378,7 @@ impl Db {
                 published_at TEXT DEFAULT '',
                 is_read INTEGER NOT NULL DEFAULT 0,
                 is_starred INTEGER NOT NULL DEFAULT 0,
+                read_at TEXT NOT NULL DEFAULT '',
                 FOREIGN KEY(feed_id) REFERENCES feeds(id) ON DELETE CASCADE);
              CREATE UNIQUE INDEX IF NOT EXISTS idx_articles_guid ON articles(feed_id, guid);
              CREATE INDEX IF NOT EXISTS idx_articles_pub ON articles(published_at);",
@@ -444,6 +447,14 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         }
+        // 最近阅读时间（仅本机记录，用于「最近阅读」筛选）
+        if !column_exists("articles", "read_at")? {
+            conn.execute(
+                "ALTER TABLE articles ADD COLUMN read_at TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         // 分组稳定标识：跨设备同步时替代本地自增 id 关联分组与订阅源
         if !column_exists("groups", "uuid")? {
             conn.execute(
@@ -508,7 +519,8 @@ impl Db {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_articles_feed_pub ON articles(feed_id, published_at DESC);
              CREATE INDEX IF NOT EXISTS idx_articles_read ON articles(is_read);
-             CREATE INDEX IF NOT EXISTS idx_articles_starred ON articles(is_starred);",
+             CREATE INDEX IF NOT EXISTS idx_articles_starred ON articles(is_starred);
+             CREATE INDEX IF NOT EXISTS idx_articles_read_at ON articles(read_at DESC);",
         )
         .map_err(|e| e.to_string())?;
 
@@ -911,6 +923,7 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let mut base_clauses: Vec<String> = vec!["1=1".into()];
         let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        let recent = scope.kind == "recent";
         match scope.kind.as_str() {
             "feed" => base_clauses.push(format!("a.feed_id={}", scope.id)),
             "group" => base_clauses.push(format!(
@@ -919,6 +932,7 @@ impl Db {
             )),
             "unread" => base_clauses.push("a.is_read=0".into()),
             "starred" => base_clauses.push("a.is_starred=1".into()),
+            "recent" => base_clauses.push("a.read_at != ''".into()),
             _ => {}
         }
         let s = search.trim();
@@ -954,12 +968,19 @@ impl Db {
         let total: i64 = conn
             .query_row(&total_sql, params_ref.as_slice(), |r| r.get(0))
             .map_err(|e| e.to_string())?;
+        // 「最近阅读」最多展示 10 条，按本机阅读时间倒序
+        let (total, total_all, limit) = if recent {
+            (total.min(10), total_all.min(10), limit.min(10))
+        } else {
+            (total, total_all, limit)
+        };
+        let order_by = if recent { "a.read_at DESC" } else { "a.published_at DESC" };
         let sql = format!(
             "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, '', '',
-                    a.author, a.url, a.published_at, a.is_read, a.is_starred
+                    a.author, a.url, a.published_at, a.is_read, a.is_starred, a.read_at
              FROM articles a LEFT JOIN feeds f ON f.id=a.feed_id
              WHERE {unread_where}
-             ORDER BY a.published_at DESC, a.id DESC LIMIT {limit} OFFSET {offset}"
+             ORDER BY {order_by}, a.id DESC LIMIT {limit} OFFSET {offset}"
         );
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
@@ -978,6 +999,7 @@ impl Db {
                     published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     is_read: r.get::<_, i64>(11)? != 0,
                     is_starred: r.get::<_, i64>(12)? != 0,
+                    read_at: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -994,7 +1016,7 @@ impl Db {
         let mut stmt = conn
             .prepare(
                 "SELECT a.id, a.feed_id, COALESCE(f.title,''), a.guid, a.title, a.summary, a.content, a.extracted_content,
-                        a.author, a.url, a.published_at, a.is_read, a.is_starred
+                        a.author, a.url, a.published_at, a.is_read, a.is_starred, a.read_at
                  FROM articles a
                  LEFT JOIN feeds f ON f.id=a.feed_id
                  WHERE a.id=?1",
@@ -1015,10 +1037,22 @@ impl Db {
                 published_at: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                 is_read: r.get::<_, i64>(11)? != 0,
                 is_starred: r.get::<_, i64>(12)? != 0,
+                read_at: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
             })
         })
         .optional()
         .map_err(|e| e.to_string())
+    }
+
+    /// 记录文章最近一次被打开阅读的时间（仅本机，不触发同步）。
+    pub fn touch_article_read(&self, id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE articles SET read_at=?1 WHERE id=?2",
+            params![now_iso(), id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn update_article_extracted_content(&self, id: i64, content: &str) -> Result<(), String> {

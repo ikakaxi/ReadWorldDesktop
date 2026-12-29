@@ -588,6 +588,7 @@ fn main() {
             commands::get_tree,
             commands::get_articles,
             commands::get_article,
+            commands::touch_article_read,
             commands::set_article_read,
             commands::set_article_starred,
             commands::mark_all_read,

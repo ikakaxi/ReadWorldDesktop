@@ -43,15 +43,6 @@ target\release\readworld.exe
 
 <img src="imgs/ReadWorld界面.png" alt="ReadWorld界面示例">
 
-### GitHub Actions 打包
-
-仓库已配置 `.github/workflows/build.yml`：推送到 `main` 或手动触发（Actions → Build Desktop → Run workflow）会自动构建：
-
-- **Windows x64**：NSIS 安装包与单文件 `readworld.exe`
-- **macOS Universal**：同时支持 Intel 与 Apple Silicon 的未签名 `.dmg`
-
-构建产物在对应 workflow 运行的 Artifacts 中下载（保留 90 天）；推送 `v*` 标签时还会自动创建 GitHub Release 并附带 Windows / macOS 安装包。macOS 构建未做签名与公证，首次打开需右键 → 打开。
-
 ## 数据存储
 
 Windows 下数据跟随程序目录存放（不占 C 盘 AppData）；macOS 下存放在 `~/Library/Application Support/ReadWorld/`。目录内容：
