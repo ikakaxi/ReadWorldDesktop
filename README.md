@@ -84,8 +84,9 @@ Windows 下数据跟随程序目录存放（不占 C 盘 AppData）；macOS 下�
 
 ## 支持作者
 
+Read World Desktop 由个人业余维护，如果你觉得它好用，欢迎通过微信扫码赞赏支持我继续开发：
 
-
+<img src="imgs/微信赞赏码.jpg" alt="微信赞赏码" width="360">
 
 ## 开源协议
 
