@@ -39,15 +39,24 @@ cargo build --release
 target\release\readworld.exe
 ```
 
+### GitHub Actions 打包
+
+仓库已配置 `.github/workflows/build.yml`：推送到 `main` 或手动触发（Actions → Build Desktop → Run workflow）会自动构建：
+
+- **Windows x64**：NSIS 安装包与单文件 `readworld.exe`
+- **macOS Universal**：同时支持 Intel 与 Apple Silicon 的未签名 `.dmg`
+
+构建产物在对应 workflow 运行的 Artifacts 中下载（保留 90 天）；推送 `v*` 标签时还会自动创建 GitHub Release 并附带 Windows / macOS 安装包。macOS 构建未做签名与公证，首次打开需右键 → 打开。
+
 ## 数据存储
 
-数据跟随程序目录存放（不占 C 盘 AppData）：
+Windows 下数据跟随程序目录存放（不占 C 盘 AppData）；macOS 下存放在 `~/Library/Application Support/ReadWorld/`。目录内容：
 
-- 数据库：`<程序目录>\data\readworld.db`（SQLite，启用 WAL 与 FTS5 全文索引）
-- 设置：`<程序目录>\data\settings.json`（原子写入）
-- 订阅源图标缓存：`<程序目录>\data\icons\`
-- WebView2 用户数据：`<程序目录>\data\WebView2\`
-- 广告拦截规则与编译缓存：`<程序目录>\data\adblock\`（规则每 7 天自动尝试更新；`engine.cache` 为规则编译缓存）
+- 数据库：`data/readworld.db`（SQLite，启用 WAL 与 FTS5 全文索引）
+- 设置：`data/settings.json`（原子写入）
+- 订阅源图标缓存：`data/icons/`
+- WebView2 用户数据：`data/WebView2/`
+- 广告拦截规则与编译缓存：`data/adblock/`（规则每 7 天自动尝试更新；`engine.cache` 为规则编译缓存）
 
 可用环境变量 `READWORLD_DATA_DIR` 指定数据目录；`data\` 已加入 `.gitignore`，不进仓库。
 

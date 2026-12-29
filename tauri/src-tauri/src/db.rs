@@ -288,13 +288,29 @@ pub fn data_dir() -> PathBuf {
             return PathBuf::from(v);
         }
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    let dir = exe
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .join("data");
-    let _ = std::fs::create_dir_all(&dir);
-    dir
+    // macOS 应用包内不可写（且会破坏签名），按系统惯例存到 ~/Library/Application Support。
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = home
+            .join("Library")
+            .join("Application Support")
+            .join("ReadWorld");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+        let dir = exe
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join("data");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
 }
 
 pub fn db_path() -> PathBuf {

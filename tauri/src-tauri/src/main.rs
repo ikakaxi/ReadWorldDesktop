@@ -374,6 +374,8 @@ fn build_article_webview(
     // ② 被墙字体资源（fonts.googleapis.com 等）快速失败：挂死的样式表请求会让 Chromium
     //    一直封锁首帧绘制、load 事件永不到达（实测 appinn 的两个 Google Sans 样式表），
     //    页面白屏滚不动，快速失败让其降级到系统字体
+    #[cfg(windows)]
+    {
     let app_h = app_handle.clone();
     let _ = web_wv.with_webview(move |pwv| unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -446,6 +448,7 @@ fn build_article_webview(
             &mut token,
         );
     });
+    } // #[cfg(windows)]
 
     Ok(())
 }
