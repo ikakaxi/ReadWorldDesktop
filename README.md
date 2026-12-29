@@ -39,6 +39,10 @@ cargo build --release
 target\release\readworld.exe
 ```
 
+### 界面示例
+
+<img src="imgs/ReadWorld界面.png" alt="ReadWorld界面示例">
+
 ### GitHub Actions 打包
 
 仓库已配置 `.github/workflows/build.yml`：推送到 `main` 或手动触发（Actions → Build Desktop → Run workflow）会自动构建：
