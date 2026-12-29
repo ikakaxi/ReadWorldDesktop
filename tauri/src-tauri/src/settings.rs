@@ -42,6 +42,10 @@ pub struct AppSettings {
     pub last_selected_id: i64,
     /// 上次打开的文章 id（0 = 无）
     pub last_article_id: i64,
+    /// 跨设备同步（同步订阅源列表与已读/收藏状态；设置本身不参与同步）
+    pub sync_enabled: bool,
+    pub sync_url: String,
+    pub sync_token: String,
 }
 
 impl Default for AppSettings {
@@ -76,6 +80,9 @@ impl Default for AppSettings {
             last_selected_kind: "all".into(),
             last_selected_id: 0,
             last_article_id: 0,
+            sync_enabled: false,
+            sync_url: String::new(),
+            sync_token: String::new(),
         }
     }
 }
@@ -150,6 +157,9 @@ mod tests {
         assert_eq!(s.last_selected_kind, "all");
         assert_eq!(s.last_selected_id, 0);
         assert_eq!(s.last_article_id, 0);
+        assert!(!s.sync_enabled);
+        assert!(s.sync_url.is_empty());
+        assert!(s.sync_token.is_empty());
     }
 
     #[test]
@@ -190,6 +200,9 @@ mod tests {
             last_selected_kind: "feed".into(),
             last_selected_id: 7,
             last_article_id: 123,
+            sync_enabled: true,
+            sync_url: "http://192.168.100.104:8787".into(),
+            sync_token: "test-token".into(),
         };
         let text = serde_json::to_string(&s).unwrap();
         let back: AppSettings = serde_json::from_str(&text).unwrap();

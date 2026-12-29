@@ -1,5 +1,7 @@
 # Read World Desktop
 
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 Windows 桌面 RSS 阅读器，Tauri 2（Rust + WebView2）实现，交互参考主流 RSS 阅读器并适配桌面操作习惯。
 
 ## 功能
@@ -58,6 +60,7 @@ target\release\readworld.exe
 | feed-rs | RSS / Atom / RDF 解析 |
 | scraper / lol_html | 可读性正文提取与 HTML 清洗 |
 | adblock（Brave） | EasyList / EasyList China 广告拦截 |
+| Noto Sans SC（思源黑体） | 内置界面字体，SIL OFL 1.1（见 `tauri/ui/fonts/OFL.txt`） |
 
 无第三方 UI 库，界面为手写 HTML/CSS（无边框窗口、自绘标题栏、内联 SVG 图标）。
 
@@ -65,3 +68,14 @@ target\release\readworld.exe
 
 - `tauri/src-tauri/`：Rust 后端（窗口、数据库、网络、正文提取、广告拦截、OPML）
 - `tauri/ui/`：前端（`index.html` / `style.css` / `app.js` 与字体）
+
+## 支持作者
+
+
+
+
+## 开源协议
+
+本项目以 [GNU General Public License v3.0](LICENSE) 发布，Copyright (C) 2026 kakaxi。你可以自由使用、修改和分发；分发修改版或衍生作品时，须同样以 GPL-3.0 开源。
+
+内置字体 Noto Sans SC（思源黑体）采用 SIL Open Font License 1.1，授权文本见 [`tauri/ui/fonts/OFL.txt`](tauri/ui/fonts/OFL.txt)。

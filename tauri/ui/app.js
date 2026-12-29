@@ -1126,6 +1126,23 @@ listen("refresh-end", () => {
   document.querySelectorAll(".icon-btn.spinning").forEach((b) => b.classList.remove("spinning"));
   document.querySelectorAll(".n-refresh.persistent").forEach((n) => n.classList.remove("persistent"));
 });
+// 跨设备同步完成：只有远端变更真正改到本地数据时才刷新界面（本机操作回传不回刷）
+listen("sync-done", async (e) => {
+  const p = (e && e.payload) || {};
+  if (!p.ok) return;
+  if (!(p.applied > 0)) return;
+  await loadTree();
+  loadArticles(true);
+  if (state.current) {
+    try {
+      const detail = await invoke("get_article", { id: state.current.id });
+      if (detail && state.current && state.current.id === detail.id) {
+        Object.assign(state.current, detail);
+        updateReaderButtons();
+      }
+    } catch { }
+  }
+});
 
 // ---------- 右键菜单 ----------
 function showMenu(x, y, items) {
@@ -1947,6 +1964,12 @@ function settingsModal() {
     <div class="m-section">系统</div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-notify" ${s.new_article_notify ? "checked" : ""}/> 新文章时弹出托盘通知</label></div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-tray" ${s.minimize_to_tray ? "checked" : ""}/> 关闭窗口时最小化到托盘</label></div>
+    <div class="m-sep"></div>
+    <div class="m-section">跨设备同步（仅同步订阅源与已读/收藏状态，不同步本机设置）</div>
+    <div class="m-row"><label class="m-check"><input type="checkbox" id="m-sync-enabled" ${s.sync_enabled ? "checked" : ""}/> 启用跨设备同步</label></div>
+    <div class="m-grid"><span class="m-lbl">服务地址</span><input type="text" id="m-sync-url" class="m-grow" placeholder="http://192.168.100.104:8787" value="${escapeHtml(s.sync_url || "")}"></div>
+    <div class="m-grid"><span class="m-lbl">同步令牌</span><input type="text" id="m-sync-token" class="m-grow" placeholder="NAS 上 data/token.txt 的内容" value="${escapeHtml(s.sync_token || "")}"></div>
+    <div class="m-sync-row"><span class="m-sync-status" id="m-sync-status">读取同步状态…</span><button class="btn" id="m-sync-now" type="button">立即同步</button></div>
     <div class="m-actions"><button class="btn" id="m-cancel">取消</button><button class="btn primary" id="m-ok">保存</button></div>`, "m-narrow");
 
   // 标题栏关闭按钮
@@ -1983,6 +2006,48 @@ function settingsModal() {
   const getPrevHotkey = setupHotkeyInput($("s-prev-hotkey"), s.prev_article_hotkey ?? "Alt+ArrowUp");
   const getNextHotkey = setupHotkeyInput($("s-next-hotkey"), s.next_article_hotkey ?? "Alt+ArrowDown");
 
+  // 同步状态与「立即同步」
+  const renderSyncStatus = (st) => {
+    const el = $("m-sync-status");
+    if (!el) return;
+    if (!st) {
+      el.textContent = "读取同步状态失败";
+      return;
+    }
+    let txt = st.last_sync_at ? `上次同步：${fmtDate(st.last_sync_at)}` : "尚未同步";
+    if (st.pending > 0) txt += `；待上传 ${st.pending} 条`;
+    if (st.last_error) txt += `；上次失败：${st.last_error}`;
+    el.textContent = txt;
+  };
+  invoke("get_sync_status").then(renderSyncStatus).catch(() => renderSyncStatus(null));
+  $("m-sync-now").onclick = async () => {
+    const url = $("m-sync-url").value.trim();
+    const token = $("m-sync-token").value.trim();
+    const enabled = $("m-sync-enabled").checked;
+    s.sync_enabled = enabled;
+    s.sync_url = url;
+    s.sync_token = token;
+    if (!url || !token) {
+      $("m-sync-status").textContent = "请先填写服务地址和同步令牌";
+      return;
+    }
+    const btn = $("m-sync-now");
+    btn.disabled = true;
+    $("m-sync-status").textContent = "正在同步…";
+    try {
+      const r = await invoke("sync_now", { url, token, enabled });
+      const el = $("m-sync-status");
+      if (el) el.textContent = r && r.message ? r.message : "同步完成";
+      invoke("get_sync_status").then(renderSyncStatus).catch(() => {});
+    } catch (e) {
+      const el = $("m-sync-status");
+      if (el) el.textContent = "同步失败：" + e;
+    } finally {
+      const b = $("m-sync-now");
+      if (b) b.disabled = false;
+    }
+  };
+
   $("m-cancel").onclick = closeModal;
   $("m-ok").onclick = () => {
     const oldDark = s.theme === "深色" && s.web_dark_mode !== false;
@@ -2001,6 +2066,9 @@ function settingsModal() {
     s.web_full_hotkey = getWebFullHotkey();
     s.prev_article_hotkey = getPrevHotkey();
     s.next_article_hotkey = getNextHotkey();
+    s.sync_enabled = $("m-sync-enabled").checked;
+    s.sync_url = $("m-sync-url").value.trim();
+    s.sync_token = $("m-sync-token").value.trim();
     const newDark = s.theme === "深色" && s.web_dark_mode !== false;
     saveSettings().then(() => {
       applyTheme();
@@ -2483,6 +2551,10 @@ async function init() {
   setTimeout(syncWebBounds, 500);
   setStatus("就绪");
   document.title = `Read World - ${state.tree.total_unread} 条未读`;
+  // 启动同步放到界面事件监听就绪之后触发，首次同步应用到远端变更时由 sync-done 事件刷新界面
+  if (state.settings && state.settings.sync_enabled && state.settings.sync_url && state.settings.sync_token) {
+    invoke("sync_now").catch(() => {});
+  }
 }
 
 // 文章是否属于当前选中的侧栏范围（含只看未读）

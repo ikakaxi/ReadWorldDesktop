@@ -10,9 +10,222 @@ pub struct Db {
     pub conn: Mutex<Connection>,
 }
 
+/// 同步快照中的分组条目（用于首次启用同步时上传本地已有数据）。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GroupSnap {
+    pub uuid: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub is_default: bool,
+    pub pinned: bool,
+    pub use_proxy: bool,
+}
+
+/// 同步快照中的订阅源条目。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FeedSnap {
+    pub url: String,
+    pub group_key: Option<String>,
+    pub title: String,
+    pub site_url: String,
+    pub description: String,
+    pub notify: bool,
+    pub use_proxy: bool,
+    pub sort_order: i64,
+}
+
+/// 同步快照中的已读/收藏状态（按 订阅源地址 + guid 定位）。
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StateSnap {
+    pub feed_url: String,
+    pub guid: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Snapshot {
+    pub groups: Vec<GroupSnap>,
+    pub feeds: Vec<FeedSnap>,
+    pub states: Vec<StateSnap>,
+}
+
+/// 待推送的本地变更（payload 为将要发送给同步服务的完整 JSON 变更对象）。
+#[derive(Serialize, Clone, Debug)]
+pub struct OutboxItem {
+    pub id: i64,
+    pub kind: String,
+    pub key: String,
+    pub aux: String,
+    pub payload: String,
+}
+
+fn outbox_insert(
+    conn: &Connection,
+    kind: &str,
+    key: &str,
+    aux: &str,
+    payload: &str,
+) -> Result<(), String> {
+    // 同一实体/字段反复修改时只保留最新一条待推送变更
+    conn.execute(
+        "DELETE FROM sync_outbox WHERE kind=?1 AND key=?2 AND aux=?3",
+        params![kind, key, aux],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO sync_outbox(kind, key, aux, payload) VALUES(?1,?2,?3,?4)",
+        params![kind, key, aux, payload],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 把某个分组当前快照写入待推送队列。
+fn enqueue_group(conn: &Connection, id: i64) -> Result<(), String> {
+    let row = conn
+        .query_row(
+            "SELECT uuid, name, sort_order, is_default, pinned, use_proxy FROM groups WHERE id=?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((uuid, name, sort_order, is_default, pinned, use_proxy)) = row {
+        let payload = serde_json::json!({
+            "kind": "group",
+            "uuid": uuid,
+            "name": name,
+            "sort_order": sort_order,
+            "is_default": is_default,
+            "pinned": pinned,
+            "use_proxy": use_proxy,
+            "deleted": false,
+        })
+        .to_string();
+        outbox_insert(conn, "group", &uuid, "", &payload)?;
+    }
+    Ok(())
+}
+
+/// 把某个订阅源当前快照写入待推送队列。
+fn enqueue_feed(conn: &Connection, id: i64) -> Result<(), String> {
+    let row = conn
+        .query_row(
+            "SELECT f.url, f.title, COALESCE(f.site_url,''), COALESCE(f.description,''),
+                    f.notify, f.use_proxy, f.sort_order, g.uuid
+             FROM feeds f LEFT JOIN groups g ON g.id=f.group_id WHERE f.id=?1",
+            params![id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)? != 0,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some((url, title, site_url, description, notify, use_proxy, sort_order, group_key)) =
+        row
+    {
+        let payload = serde_json::json!({
+            "kind": "feed",
+            "url": url,
+            "group_key": group_key,
+            "title": title,
+            "site_url": site_url,
+            "description": description,
+            "notify": notify,
+            "use_proxy": use_proxy,
+            "sort_order": sort_order,
+            "deleted": false,
+        })
+        .to_string();
+        outbox_insert(conn, "feed", &url, "", &payload)?;
+    }
+    Ok(())
+}
+
+fn enqueue_group_delete(conn: &Connection, uuid: &str) -> Result<(), String> {
+    let payload = serde_json::json!({"kind": "group", "uuid": uuid, "deleted": true}).to_string();
+    outbox_insert(conn, "group_del", uuid, "", &payload)
+}
+
+fn enqueue_feed_delete(conn: &Connection, url: &str) -> Result<(), String> {
+    let payload = serde_json::json!({"kind": "feed", "url": url, "deleted": true}).to_string();
+    outbox_insert(conn, "feed_del", url, "", &payload)
+}
+
+/// 查看某实体/字段是否还有未推送的本地变更（用于拉取时避免覆盖本地新改动）。
+fn has_pending(conn: &Connection, kinds: &[&str], key: &str, aux: Option<&str>) -> Result<bool, String> {
+    for kind in kinds {
+        let n: i64 = match aux {
+            Some(a) => conn.query_row(
+                "SELECT COUNT(1) FROM sync_outbox WHERE kind=?1 AND key=?2 AND aux=?3",
+                params![kind, key, a],
+                |r| r.get(0),
+            ),
+            None => conn.query_row(
+                "SELECT COUNT(1) FROM sync_outbox WHERE kind=?1 AND key=?2",
+                params![kind, key],
+                |r| r.get(0),
+            ),
+        }
+        .map_err(|e| e.to_string())?;
+        if n > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 默认分组的稳定同步标识（各端一致，用于合并各端自带的默认分组）。
+pub const DEFAULT_GROUP_UUID: &str = "default";
+
+/// 生成同步用的随机标识（分组 uuid；不引入额外随机依赖）。
+pub fn gen_uuid() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static CTR: AtomicU64 = AtomicU64::new(0);
+    let nano = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let ctr = CTR.fetch_add(1, Ordering::Relaxed);
+    let mut h1 = std::collections::hash_map::RandomState::new().build_hasher();
+    h1.write_u128(nano);
+    h1.write_u64(ctr);
+    h1.write_u32(std::process::id());
+    let a = h1.finish();
+    let mut h2 = std::collections::hash_map::RandomState::new().build_hasher();
+    h2.write_u64(a);
+    h2.write_u64(nano as u64);
+    h2.write_u64(ctr);
+    h2.write_u32(std::process::id());
+    let b = h2.finish();
+    format!("{a:016x}{b:016x}")
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Group {
     pub id: i64,
+    pub uuid: String,
     pub name: String,
     pub sort_order: i64,
     pub is_default: bool,
@@ -215,6 +428,65 @@ impl Db {
             )
             .map_err(|e| e.to_string())?;
         }
+        // 分组稳定标识：跨设备同步时替代本地自增 id 关联分组与订阅源
+        if !column_exists("groups", "uuid")? {
+            conn.execute(
+                "ALTER TABLE groups ADD COLUMN uuid TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute(
+            "UPDATE groups SET uuid='default' WHERE is_default=1 AND (uuid IS NULL OR uuid='')",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+        {
+            let ids: Vec<i64> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM groups WHERE uuid IS NULL OR uuid=''")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, i64>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for id in ids {
+                conn.execute(
+                    "UPDATE groups SET uuid=?1 WHERE id=?2",
+                    params![gen_uuid(), id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_uuid ON groups(uuid)",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+
+        // 同步相关辅助表（仅本机使用，不参与跨端同步）
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sync_meta(
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+             CREATE TABLE IF NOT EXISTS sync_outbox(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                key TEXT NOT NULL,
+                aux TEXT NOT NULL DEFAULT '',
+                payload TEXT NOT NULL
+            );
+             CREATE TABLE IF NOT EXISTS sync_states_mirror(
+                feed_url TEXT NOT NULL,
+                guid TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                is_starred INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(feed_url, guid)
+            );",
+        )
+        .map_err(|e| e.to_string())?;
 
         // 列表/筛选/计数常用索引
         conn.execute_batch(
@@ -266,7 +538,7 @@ impl Db {
         }
 
         conn.execute(
-            "INSERT INTO groups(name, sort_order, is_default) SELECT '默认分组', -1, 1
+            "INSERT INTO groups(name, sort_order, is_default, uuid) SELECT '默认分组', -1, 1, 'default'
              WHERE NOT EXISTS(SELECT 1 FROM groups WHERE is_default=1)",
             [],
         )
@@ -279,17 +551,18 @@ impl Db {
     pub fn get_groups(&self) -> Result<Vec<Group>, String> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn
-            .prepare("SELECT id, name, sort_order, is_default, use_proxy, pinned FROM groups ORDER BY pinned DESC, sort_order, id")
+            .prepare("SELECT id, uuid, name, sort_order, is_default, use_proxy, pinned FROM groups ORDER BY pinned DESC, sort_order, id")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok(Group {
                     id: r.get(0)?,
-                    name: r.get(1)?,
-                    sort_order: r.get(2)?,
-                    is_default: r.get::<_, i64>(3)? != 0,
-                    use_proxy: r.get::<_, i64>(4)? != 0,
-                    pinned: r.get::<_, i64>(5)? != 0,
+                    uuid: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    name: r.get(2)?,
+                    sort_order: r.get(3)?,
+                    is_default: r.get::<_, i64>(4)? != 0,
+                    use_proxy: r.get::<_, i64>(5)? != 0,
+                    pinned: r.get::<_, i64>(6)? != 0,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -298,38 +571,50 @@ impl Db {
 
     pub fn add_group(&self, name: &str) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
+        let uuid = gen_uuid();
         conn.execute(
-            "INSERT INTO groups(name, sort_order) VALUES(?1, (SELECT COALESCE(MAX(sort_order),0)+1 FROM groups))",
-            params![name],
+            "INSERT INTO groups(name, sort_order, uuid) VALUES(?1, (SELECT COALESCE(MAX(sort_order),0)+1 FROM groups), ?2)",
+            params![name, uuid],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        enqueue_group(&conn, id)?;
+        Ok(id)
     }
 
     pub fn rename_group(&self, id: i64, name: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE groups SET name=?1 WHERE id=?2", params![name, id])
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE groups SET name=?1 WHERE id=?2", params![name, id])
             .map_err(|e| e.to_string())?;
+        enqueue_group(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn set_group_proxy(&self, id: i64, enabled: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "UPDATE groups SET use_proxy=?1 WHERE id=?2",
             params![enabled as i64, id],
         )
         .map_err(|e| e.to_string())?;
+        enqueue_group(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn set_group_pinned(&self, id: i64, pinned: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "UPDATE groups SET pinned=?1 WHERE id=?2",
             params![pinned as i64, id],
         )
         .map_err(|e| e.to_string())?;
+        enqueue_group(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -345,6 +630,9 @@ impl Db {
                     .map_err(|e| e.to_string())?;
             }
         }
+        for id in ids {
+            enqueue_group(&tx, *id)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -352,11 +640,38 @@ impl Db {
     pub fn delete_group(&self, id: i64) -> Result<(), String> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction().map_err(|e| e.to_string())?;
+        // 先收集组内订阅源，取消订阅需要同步给其他设备并清理其状态缓存
+        let feeds: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, url FROM feeds WHERE group_id=?1")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| e.to_string())?;
+            rows.filter_map(Result::ok).collect()
+        };
+        for (_fid, url) in &feeds {
+            enqueue_feed_delete(&tx, url)?;
+            tx.execute("DELETE FROM sync_states_mirror WHERE feed_url=?1", params![url])
+                .map_err(|e| e.to_string())?;
+        }
+        let uuid: Option<String> = tx
+            .query_row(
+                "SELECT uuid FROM groups WHERE id=?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+            .flatten();
         // 删除分组时一并删除组内订阅源（文章由外键级联删除）
         tx.execute("DELETE FROM feeds WHERE group_id=?1", params![id])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM groups WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
+        if let Some(uuid) = uuid.filter(|u| !u.is_empty() && u != DEFAULT_GROUP_UUID) {
+            enqueue_group_delete(&tx, &uuid)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -413,12 +728,32 @@ impl Db {
             ],
         )
         .map_err(|e| e.to_string())?;
-        Ok(conn.last_insert_rowid())
+        let id = conn.last_insert_rowid();
+        enqueue_feed(&conn, id)?;
+        Ok(id)
     }
 
     pub fn update_feed_meta(&self, f: &Feed) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        // 只有同步范围内的字段变化时才写入待推送队列（last_updated 每次刷新都变，不入队）
+        let old: Option<(Option<i64>, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT group_id, title, COALESCE(site_url,''), COALESCE(description,''), notify FROM feeds WHERE id=?1",
+                params![f.id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "UPDATE feeds SET group_id=?1, title=?2, site_url=?3, description=?4, last_updated=?5, notify=?6 WHERE id=?7",
             params![
                 f.group_id,
@@ -431,27 +766,62 @@ impl Db {
             ],
         )
         .map_err(|e| e.to_string())?;
+        if let Some((og, ot, os, od, on)) = old {
+            if og != f.group_id
+                || ot != f.title
+                || os != f.site_url
+                || od != f.description
+                || (on != 0) != f.notify
+            {
+                enqueue_feed(&tx, f.id)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn rename_feed(&self, id: i64, title: &str) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE feeds SET title=?1 WHERE id=?2", params![title, id])
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE feeds SET title=?1 WHERE id=?2", params![title, id])
             .map_err(|e| e.to_string())?;
+        enqueue_feed(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn delete_feed(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM feeds WHERE id=?1", params![id])
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let url: Option<String> = tx
+            .query_row(
+                "SELECT url FROM feeds WHERE id=?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
             .map_err(|e| e.to_string())?;
+        if let Some(url) = &url {
+            enqueue_feed_delete(&tx, url)?;
+            tx.execute(
+                "DELETE FROM sync_states_mirror WHERE feed_url=?1",
+                params![url],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute("DELETE FROM feeds WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn move_feed(&self, id: i64, group_id: Option<i64>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE feeds SET group_id=?1 WHERE id=?2", params![group_id, id])
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute("UPDATE feeds SET group_id=?1 WHERE id=?2", params![group_id, id])
             .map_err(|e| e.to_string())?;
+        enqueue_feed(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -467,17 +837,23 @@ impl Db {
                     .map_err(|e| e.to_string())?;
             }
         }
+        for id in ids {
+            enqueue_feed(&tx, *id)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn set_feed_proxy(&self, id: i64, enabled: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
             "UPDATE feeds SET use_proxy=?1 WHERE id=?2",
             params![enabled as i64, id],
         )
         .map_err(|e| e.to_string())?;
+        enqueue_feed(&tx, id)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -677,37 +1053,198 @@ impl Db {
                     .map_err(|e| e.to_string())?;
             }
         }
+        // 新抓取到的文章套用已同步的已读/收藏状态（其他设备事先标过已读/收藏但本机还没抓到这篇文章）
+        {
+            let mirror: HashMap<String, (i64, i64)> = {
+                let mut mstmt = tx
+                    .prepare(
+                        "SELECT m.guid, m.is_read, m.is_starred FROM sync_states_mirror m
+                         JOIN feeds f ON f.url=m.feed_url WHERE f.id=?1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = mstmt
+                    .query_map(params![feed_id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut m = HashMap::new();
+                for row in rows {
+                    if let Ok((guid, r, s)) = row {
+                        m.insert(guid, (r, s));
+                    }
+                }
+                m
+            };
+            if !mirror.is_empty() {
+                for (guid, _, _, _, _, _, _) in items {
+                    if let Some((r, s)) = mirror.get(guid) {
+                        tx.execute(
+                            "UPDATE articles SET is_read=?1, is_starred=?2 WHERE feed_id=?3 AND guid=?4",
+                            params![*r, *s, feed_id, guid],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(added)
     }
 
     pub fn set_article_read(&self, id: i64, read: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE articles SET is_read=?1 WHERE id=?2", params![read as i64, id])
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let row: Option<(i64, i64, String, String)> = tx
+            .query_row(
+                "SELECT a.is_read, a.is_starred, f.url, a.guid
+                 FROM articles a JOIN feeds f ON f.id=a.feed_id WHERE a.id=?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
             .map_err(|e| e.to_string())?;
+        if let Some((old_read, old_star, feed_url, guid)) = row {
+            if (old_read != 0) != read {
+                tx.execute(
+                    "UPDATE articles SET is_read=?1 WHERE id=?2",
+                    params![read as i64, id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT INTO sync_states_mirror(feed_url, guid, is_read, is_starred)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(feed_url, guid) DO UPDATE SET is_read=excluded.is_read",
+                    params![feed_url, guid, read as i64, old_star],
+                )
+                .map_err(|e| e.to_string())?;
+                let payload = serde_json::json!({
+                    "kind": "read",
+                    "feed_url": feed_url,
+                    "guid": guid,
+                    "value": if read { 1 } else { 0 },
+                })
+                .to_string();
+                outbox_insert(&tx, "read", &feed_url, &guid, &payload)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
     pub fn set_article_starred(&self, id: i64, starred: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE articles SET is_starred=?1 WHERE id=?2", params![starred as i64, id])
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let row: Option<(i64, i64, String, String)> = tx
+            .query_row(
+                "SELECT a.is_read, a.is_starred, f.url, a.guid
+                 FROM articles a JOIN feeds f ON f.id=a.feed_id WHERE a.id=?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()
             .map_err(|e| e.to_string())?;
+        if let Some((old_read, old_star, feed_url, guid)) = row {
+            if (old_star != 0) != starred {
+                tx.execute(
+                    "UPDATE articles SET is_starred=?1 WHERE id=?2",
+                    params![starred as i64, id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute(
+                    "INSERT INTO sync_states_mirror(feed_url, guid, is_read, is_starred)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(feed_url, guid) DO UPDATE SET is_starred=excluded.is_starred",
+                    params![feed_url, guid, old_read, starred as i64],
+                )
+                .map_err(|e| e.to_string())?;
+                let payload = serde_json::json!({
+                    "kind": "star",
+                    "feed_url": feed_url,
+                    "guid": guid,
+                    "value": if starred { 1 } else { 0 },
+                })
+                .to_string();
+                outbox_insert(&tx, "star", &feed_url, &guid, &payload)?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
-    pub fn mark_all_read(&self, scope: &ArticleScope, unread_only: bool) -> Result<(), String> {
+    pub fn mark_all_read(&self, scope: &ArticleScope, _unread_only: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let mut extra = String::new();
         match scope.kind.as_str() {
-            "feed" => extra = format!("feed_id={} AND ", scope.id),
+            "feed" => extra = format!("a.feed_id={} AND ", scope.id),
             "group" => {
-                extra = format!("feed_id IN (SELECT id FROM feeds WHERE group_id={}) AND ", scope.id);
+                extra = format!(
+                    "a.feed_id IN (SELECT id FROM feeds WHERE group_id={}) AND ",
+                    scope.id
+                );
             }
             _ => {}
         }
-        let unread = if unread_only { "is_read=0 AND " } else { "" };
-        let sql = format!("UPDATE articles SET is_read=1 WHERE {extra}{unread}1=1");
-        conn.execute(&sql, []).map_err(|e| e.to_string())?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let rows: Vec<(i64, i64, String, String)> = {
+            let sql = format!(
+                "SELECT a.id, a.is_starred, f.url, a.guid FROM articles a
+                 JOIN feeds f ON f.id=a.feed_id
+                 WHERE {extra}a.is_read=0"
+            );
+            let mut stmt = tx.prepare(&sql).map_err(|e| e.to_string())?;
+            let mapped = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped.filter_map(Result::ok).collect()
+        };
+        for (id, star, feed_url, guid) in rows {
+            tx.execute(
+                "UPDATE articles SET is_read=1 WHERE id=?1",
+                params![id],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO sync_states_mirror(feed_url, guid, is_read, is_starred)
+                 VALUES(?1, ?2, 1, ?3)
+                 ON CONFLICT(feed_url, guid) DO UPDATE SET is_read=excluded.is_read",
+                params![feed_url, guid, star],
+            )
+            .map_err(|e| e.to_string())?;
+            let payload = serde_json::json!({
+                "kind": "read",
+                "feed_url": feed_url,
+                "guid": guid,
+                "value": 1,
+            })
+            .to_string();
+            outbox_insert(&tx, "read", &feed_url, &guid, &payload)?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -750,5 +1287,511 @@ impl Db {
             .query_row("SELECT COUNT(1) FROM articles WHERE is_starred=1", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         Ok(n)
+    }
+
+    // ---------- 跨设备同步辅助 ----------
+
+    pub fn pending_outbox(&self, limit: i64) -> Result<Vec<OutboxItem>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, kind, key, aux, payload FROM sync_outbox ORDER BY id LIMIT ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.max(1)], |r| {
+                Ok(OutboxItem {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    key: r.get(2)?,
+                    aux: r.get(3)?,
+                    payload: r.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn delete_outbox_ids(&self, ids: &[i64]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for id in ids {
+            tx.execute("DELETE FROM sync_outbox WHERE id=?1", params![id])
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn outbox_count(&self) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(1) FROM sync_outbox", [], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT value FROM sync_meta WHERE key=?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, value],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn reset_sync_mirror(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sync_states_mirror", [])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// 本地是否处于"刚装好、没有任何用户数据"的干净状态（决定首次同步是否需要先上传本地快照）。
+    pub fn is_pristine(&self) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let feeds: i64 = conn
+            .query_row("SELECT COUNT(1) FROM feeds", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if feeds > 0 {
+            return Ok(false);
+        }
+        let (gcount, gname): (i64, String) = conn
+            .query_row(
+                "SELECT COUNT(1), COALESCE(MIN(name), '') FROM groups",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        if gcount != 1 || gname != "默认分组" {
+            return Ok(false);
+        }
+        let marked: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM articles WHERE is_read=1 OR is_starred=1",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(marked == 0)
+    }
+
+    /// 导出本地快照（分组 / 订阅源 / 已读收藏状态），用于首次启用同步时上传已有数据。
+    pub fn export_snapshot(&self) -> Result<Snapshot, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut groups = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT uuid, name, sort_order, is_default, pinned, use_proxy FROM groups ORDER BY sort_order, id")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(GroupSnap {
+                        uuid: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        name: r.get(1)?,
+                        sort_order: r.get(2)?,
+                        is_default: r.get::<_, i64>(3)? != 0,
+                        pinned: r.get::<_, i64>(4)? != 0,
+                        use_proxy: r.get::<_, i64>(5)? != 0,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                groups.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        let mut feeds = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.url, g.uuid, f.title, COALESCE(f.site_url,''), COALESCE(f.description,''),
+                            f.notify, f.use_proxy, f.sort_order
+                     FROM feeds f LEFT JOIN groups g ON g.id=f.group_id ORDER BY f.sort_order, f.id",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(FeedSnap {
+                        url: r.get(0)?,
+                        group_key: r.get::<_, Option<String>>(1)?,
+                        title: r.get(2)?,
+                        site_url: r.get(3)?,
+                        description: r.get(4)?,
+                        notify: r.get::<_, i64>(5)? != 0,
+                        use_proxy: r.get::<_, i64>(6)? != 0,
+                        sort_order: r.get(7)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                feeds.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        let mut states = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT f.url, a.guid, a.is_read, a.is_starred FROM articles a
+                     JOIN feeds f ON f.id=a.feed_id WHERE a.is_read=1 OR a.is_starred=1",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(StateSnap {
+                        feed_url: r.get(0)?,
+                        guid: r.get(1)?,
+                        is_read: r.get::<_, i64>(2)? != 0,
+                        is_starred: r.get::<_, i64>(3)? != 0,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                states.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+        Ok(Snapshot {
+            groups,
+            feeds,
+            states,
+        })
+    }
+
+    /// 应用服务端下发的分组快照/删除；返回是否真正改变了本地数据。
+    pub fn apply_remote_group(
+        &self,
+        uuid: &str,
+        name: &str,
+        sort_order: i64,
+        _is_default: bool,
+        pinned: bool,
+        use_proxy: bool,
+        deleted: bool,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        if has_pending(&conn, &["group", "group_del"], uuid, None)? {
+            return Ok(false);
+        }
+        if deleted {
+            if uuid == DEFAULT_GROUP_UUID {
+                return Ok(false);
+            }
+            let id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM groups WHERE uuid=?1",
+                    params![uuid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(id) = id else {
+                return Ok(false);
+            };
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            let urls: Vec<String> = {
+                let mut stmt = tx
+                    .prepare("SELECT url FROM feeds WHERE group_id=?1")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.filter_map(Result::ok).collect()
+            };
+            for url in &urls {
+                tx.execute(
+                    "DELETE FROM sync_states_mirror WHERE feed_url=?1",
+                    params![url],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.execute("DELETE FROM feeds WHERE group_id=?1", params![id])
+                .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM groups WHERE id=?1", params![id])
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        let is_default = uuid == DEFAULT_GROUP_UUID;
+        let existing: Option<(i64, String, i64, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT id, name, sort_order, is_default, pinned, use_proxy FROM groups WHERE uuid=?1",
+                params![uuid],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((id, oname, osort, odef, opin, oproxy)) = existing {
+            if oname == name
+                && osort == sort_order
+                && (odef != 0) == is_default
+                && (opin != 0) == pinned
+                && (oproxy != 0) == use_proxy
+            {
+                return Ok(false);
+            }
+            conn.execute(
+                "UPDATE groups SET name=?1, sort_order=?2, is_default=?3, pinned=?4, use_proxy=?5 WHERE id=?6",
+                params![
+                    name,
+                    sort_order,
+                    is_default as i64,
+                    pinned as i64,
+                    use_proxy as i64,
+                    id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            conn.execute(
+                "INSERT INTO groups(name, sort_order, is_default, use_proxy, pinned, uuid)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    name,
+                    sort_order,
+                    is_default as i64,
+                    use_proxy as i64,
+                    pinned as i64,
+                    uuid
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+    }
+
+    /// 应用服务端下发的订阅源快照/删除；返回是否真正改变了本地数据。
+    pub fn apply_remote_feed(
+        &self,
+        url: &str,
+        group_key: Option<&str>,
+        title: &str,
+        site_url: &str,
+        description: &str,
+        notify: bool,
+        use_proxy: bool,
+        sort_order: i64,
+        deleted: bool,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        if has_pending(&conn, &["feed", "feed_del"], url, None)? {
+            return Ok(false);
+        }
+        if deleted {
+            let id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM feeds WHERE url=?1",
+                    params![url],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            let Some(id) = id else {
+                return Ok(false);
+            };
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute(
+                "DELETE FROM sync_states_mirror WHERE feed_url=?1",
+                params![url],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM feeds WHERE id=?1", params![id])
+                .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        let group_id: Option<i64> = match group_key.filter(|k| !k.is_empty()) {
+            Some(gk) => {
+                let found: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM groups WHERE uuid=?1",
+                        params![gk],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| e.to_string())?;
+                Some(match found {
+                    Some(id) => id,
+                    None => {
+                        // 占位分组：正常情况下分组变更先于订阅源到达，收到后续分组快照会补齐名称
+                        conn.execute(
+                            "INSERT INTO groups(name, sort_order, is_default, use_proxy, pinned, uuid)
+                             VALUES('未命名分组', (SELECT COALESCE(MAX(sort_order),0)+1 FROM groups), 0, 0, 0, ?1)",
+                            params![gk],
+                        )
+                        .map_err(|e| e.to_string())?;
+                        conn.last_insert_rowid()
+                    }
+                })
+            }
+            None => None,
+        };
+        let existing: Option<(i64, Option<i64>, String, String, String, i64, i64, i64)> = conn
+            .query_row(
+                "SELECT id, group_id, title, COALESCE(site_url,''), COALESCE(description,''),
+                        notify, use_proxy, sort_order FROM feeds WHERE url=?1",
+                params![url],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((id, og, ot, os, od, onotify, oproxy, osort)) = existing {
+            if og == group_id
+                && ot == title
+                && os == site_url
+                && od == description
+                && (onotify != 0) == notify
+                && (oproxy != 0) == use_proxy
+                && osort == sort_order
+            {
+                return Ok(false);
+            }
+            conn.execute(
+                "UPDATE feeds SET group_id=?1, title=?2, site_url=?3, description=?4,
+                        notify=?5, use_proxy=?6, sort_order=?7 WHERE id=?8",
+                params![
+                    group_id,
+                    title,
+                    site_url,
+                    description,
+                    notify as i64,
+                    use_proxy as i64,
+                    sort_order,
+                    id
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            conn.execute(
+                "INSERT INTO feeds(group_id, title, url, site_url, description, last_updated, notify, use_proxy, sort_order)
+                 VALUES(?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8)",
+                params![
+                    group_id,
+                    title,
+                    url,
+                    site_url,
+                    description,
+                    notify as i64,
+                    use_proxy as i64,
+                    sort_order
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(true)
+        }
+    }
+
+    /// 应用服务端下发的某篇文章的已读/收藏字段（kind = "read" | "star"）；返回是否真正改变了本地数据。
+    pub fn apply_remote_state(
+        &self,
+        kind: &str,
+        feed_url: &str,
+        guid: &str,
+        value: bool,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        if has_pending(&conn, &[kind], feed_url, Some(guid))? {
+            return Ok(false);
+        }
+        let new_val = value as i64;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let mirror: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT is_read, is_starred FROM sync_states_mirror WHERE feed_url=?1 AND guid=?2",
+                params![feed_url, guid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let article: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT a.is_read, a.is_starred FROM articles a JOIN feeds f ON f.id=a.feed_id
+                 WHERE f.url=?1 AND a.guid=?2 LIMIT 1",
+                params![feed_url, guid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let mut changed = false;
+        // 镜像表：记录服务端已知状态，供尚未抓到的文章在之后入库时套用
+        let (base_read, base_star) = match mirror {
+            Some(v) => v,
+            None => article.unwrap_or((0, 0)),
+        };
+        let mirror_diff = match mirror {
+            None => true,
+            Some(v) => {
+                if kind == "read" {
+                    v.0 != new_val
+                } else {
+                    v.1 != new_val
+                }
+            }
+        };
+        if mirror_diff {
+            let (mr, ms) = if kind == "read" {
+                (new_val, base_star)
+            } else {
+                (base_read, new_val)
+            };
+            tx.execute(
+                "INSERT INTO sync_states_mirror(feed_url, guid, is_read, is_starred)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(feed_url, guid) DO UPDATE SET
+                    is_read=excluded.is_read, is_starred=excluded.is_starred",
+                params![feed_url, guid, mr, ms],
+            )
+            .map_err(|e| e.to_string())?;
+            changed = true;
+        }
+        if let Some((ar, ast)) = article {
+            let cur = if kind == "read" { ar } else { ast };
+            if cur != new_val {
+                let sql = if kind == "read" {
+                    "UPDATE articles SET is_read=?1 WHERE guid=?2 AND feed_id=(SELECT id FROM feeds WHERE url=?3)"
+                } else {
+                    "UPDATE articles SET is_starred=?1 WHERE guid=?2 AND feed_id=(SELECT id FROM feeds WHERE url=?3)"
+                };
+                tx.execute(sql, params![new_val, guid, feed_url])
+                    .map_err(|e| e.to_string())?;
+                changed = true;
+            }
+        }
+        if changed {
+            tx.commit().map_err(|e| e.to_string())?;
+        }
+        Ok(changed)
     }
 }

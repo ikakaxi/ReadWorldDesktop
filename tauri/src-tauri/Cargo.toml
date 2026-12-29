@@ -26,7 +26,7 @@ regex = "1"
 url = "2"
 rfd = "0.15"
 quick-xml = "0.41"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
 adblock = "0.10"
 # rmp 0.8.15 把 read_data_* 改成了 trait 方法，与 rmp-serde 0.15.5 不兼容，钉在 0.8.14
 rmp = "=0.8.14"

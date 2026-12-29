@@ -54,7 +54,7 @@ impl AppState {
         })
     }
 
-    fn settings(&self) -> AppSettings {
+    pub fn settings(&self) -> AppSettings {
         self.settings.lock().unwrap().clone()
     }
 
@@ -197,26 +197,39 @@ pub fn get_article(state: tauri::State<AppState>, id: i64) -> Result<Option<db::
 }
 
 #[tauri::command]
-pub fn set_article_read(state: tauri::State<AppState>, id: i64, read: bool) -> Result<(), String> {
-    state.db.set_article_read(id, read)
+pub fn set_article_read(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+    read: bool,
+) -> Result<(), String> {
+    state.db.set_article_read(id, read)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn set_article_starred(
+    app: tauri::AppHandle,
     state: tauri::State<AppState>,
     id: i64,
     starred: bool,
 ) -> Result<(), String> {
-    state.db.set_article_starred(id, starred)
+    state.db.set_article_starred(id, starred)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn mark_all_read(
+    app: tauri::AppHandle,
     state: tauri::State<AppState>,
     scope: db::ArticleScope,
     unread_only: bool,
 ) -> Result<(), String> {
-    state.db.mark_all_read(&scope, unread_only)
+    state.db.mark_all_read(&scope, unread_only)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -311,6 +324,7 @@ pub async fn discover_feeds(
 /// 勾选的子源作为该分组下的内容；否则作为单个订阅源加入所选分组。
 #[tauri::command]
 pub async fn add_selected_feeds(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     url: String,
     group_id: Option<i64>,
@@ -489,6 +503,7 @@ pub async fn add_selected_feeds(
             added += 1;
         }
     }
+    crate::sync::trigger(app);
     Ok(AddFeedsResult {
         added,
         skipped,
@@ -497,7 +512,11 @@ pub async fn add_selected_feeds(
 }
 
 #[tauri::command]
-pub fn add_group(state: tauri::State<AppState>, name: String) -> Result<db::Group, String> {
+pub fn add_group(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    name: String,
+) -> Result<db::Group, String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("分组名不能为空".into());
@@ -508,73 +527,133 @@ pub fn add_group(state: tauri::State<AppState>, name: String) -> Result<db::Grou
         return Ok(g.clone());
     }
     let id = state.db.add_group(name)?;
-    Ok(db::Group {
-        id,
-        name: name.to_string(),
-        sort_order: id,
-        is_default: false,
-        use_proxy: false,
-        pinned: false,
-    })
+    crate::sync::trigger(app);
+    let groups = state.db.get_groups()?;
+    groups
+        .into_iter()
+        .find(|g| g.id == id)
+        .ok_or_else(|| "新建分组失败".to_string())
 }
 
 #[tauri::command]
-pub fn rename_feed(state: tauri::State<AppState>, id: i64, title: String) -> Result<(), String> {
-    state.db.rename_feed(id, &title)
+pub fn rename_feed(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+    title: String,
+) -> Result<(), String> {
+    state.db.rename_feed(id, &title)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn rename_group(state: tauri::State<AppState>, id: i64, name: String) -> Result<(), String> {
-    state.db.rename_group(id, &name)
+pub fn rename_group(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+    name: String,
+) -> Result<(), String> {
+    state.db.rename_group(id, &name)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn delete_feed(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
-    state.db.delete_feed(id)
+pub fn delete_feed(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+) -> Result<(), String> {
+    state.db.delete_feed(id)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn delete_group(state: tauri::State<AppState>, id: i64) -> Result<(), String> {
+pub fn delete_group(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+) -> Result<(), String> {
     if let Some(g) = state.db.get_groups()?.into_iter().find(|g| g.id == id) {
         if g.is_default {
             return Err("默认分组不能删除".into());
         }
     }
-    state.db.delete_group(id)
+    state.db.delete_group(id)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn move_feed(
+    app: tauri::AppHandle,
     state: tauri::State<AppState>,
     id: i64,
     group_id: Option<i64>,
 ) -> Result<(), String> {
-    state.db.move_feed(id, group_id)
+    state.db.move_feed(id, group_id)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn set_feed_proxy(state: tauri::State<AppState>, id: i64, enabled: bool) -> Result<(), String> {
-    state.db.set_feed_proxy(id, enabled)
+pub fn set_feed_proxy(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+    enabled: bool,
+) -> Result<(), String> {
+    state.db.set_feed_proxy(id, enabled)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn set_group_proxy(state: tauri::State<AppState>, id: i64, enabled: bool) -> Result<(), String> {
-    state.db.set_group_proxy(id, enabled)
+pub fn set_group_proxy(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+    enabled: bool,
+) -> Result<(), String> {
+    state.db.set_group_proxy(id, enabled)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn set_group_pinned(state: tauri::State<AppState>, id: i64, pinned: bool) -> Result<(), String> {
-    state.db.set_group_pinned(id, pinned)
+pub fn set_group_pinned(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+    pinned: bool,
+) -> Result<(), String> {
+    state.db.set_group_pinned(id, pinned)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn reorder_groups(state: tauri::State<AppState>, ids: Vec<i64>) -> Result<(), String> {
-    state.db.reorder_groups(&ids)
+pub fn reorder_groups(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    ids: Vec<i64>,
+) -> Result<(), String> {
+    state.db.reorder_groups(&ids)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn reorder_feeds(state: tauri::State<AppState>, ids: Vec<i64>) -> Result<(), String> {
-    state.db.reorder_feeds(&ids)
+pub fn reorder_feeds(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    ids: Vec<i64>,
+) -> Result<(), String> {
+    state.db.reorder_feeds(&ids)?;
+    crate::sync::trigger(app);
+    Ok(())
 }
 
 // ---------- 刷新 ----------
@@ -645,6 +724,7 @@ pub async fn refresh_feed(
     .await;
     end_refresh(&state);
     let _ = app.emit("refresh-end", ());
+    crate::sync::trigger(app.clone());
     result
 }
 
@@ -777,6 +857,7 @@ pub async fn refresh_group(
     .await;
     end_refresh(&state);
     let _ = app.emit("refresh-end", ());
+    crate::sync::trigger(app.clone());
     result
 }
 
@@ -795,6 +876,7 @@ pub async fn refresh_all(app: tauri::AppHandle, state: tauri::State<'_, AppState
     .await;
     end_refresh(&state);
     let _ = app.emit("refresh-end", ());
+    crate::sync::trigger(app.clone());
     result
 }
 
@@ -1162,6 +1244,7 @@ async fn import_opml_impl(
         ));
     }
     let _ = app.emit("status", msg.clone());
+    crate::sync::trigger(app.clone());
     Ok(msg)
 }
 
@@ -1294,8 +1377,23 @@ pub fn save_settings(
     state: tauri::State<'_, AppState>,
     new_settings: AppSettings,
 ) -> Result<(), String> {
-    let old_ads = state.settings.lock().unwrap().block_ads;
+    let (old_ads, old_sync) = {
+        let cur = state.settings.lock().unwrap();
+        (
+            cur.block_ads,
+            (
+                cur.sync_enabled,
+                cur.sync_url.clone(),
+                cur.sync_token.clone(),
+            ),
+        )
+    };
     let new_ads = new_settings.block_ads;
+    let new_sync = (
+        new_settings.sync_enabled,
+        new_settings.sync_url.clone(),
+        new_settings.sync_token.clone(),
+    );
     let new_proxy = (new_settings.proxy_enabled, new_settings.proxy_address.clone());
     settings::save(&new_settings)?;
     *state.settings.lock().unwrap() = new_settings;
@@ -1308,7 +1406,63 @@ pub fn save_settings(
         }
     }
     start_auto_refresh(&app);
+    // 仅当同步配置发生变化且启用同步时立即同步一次
+    if old_sync != new_sync && new_sync.0 {
+        crate::sync::trigger(app.clone());
+    }
     Ok(())
+}
+
+// ---------- 同步 ----------
+
+#[derive(Serialize)]
+pub struct SyncStatus {
+    pub enabled: bool,
+    pub last_sync_at: String,
+    pub last_error: String,
+    pub cursor: i64,
+    pub pending: i64,
+}
+
+#[tauri::command]
+pub fn get_sync_status(state: tauri::State<AppState>) -> Result<SyncStatus, String> {
+    let s = state.settings();
+    Ok(SyncStatus {
+        enabled: s.sync_enabled,
+        last_sync_at: state.db.get_meta("last_sync_at")?.unwrap_or_default(),
+        last_error: state.db.get_meta("last_error")?.unwrap_or_default(),
+        cursor: state
+            .db
+            .get_meta("cursor")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0),
+        pending: state.db.outbox_count()?,
+    })
+}
+
+#[tauri::command]
+pub async fn sync_now(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: Option<String>,
+    token: Option<String>,
+    enabled: Option<bool>,
+) -> Result<crate::sync::SyncSummary, String> {
+    if url.is_some() || token.is_some() || enabled.is_some() {
+        let mut s = state.settings.lock().unwrap().clone();
+        if let Some(u) = url {
+            s.sync_url = u.trim().to_string();
+        }
+        if let Some(t) = token {
+            s.sync_token = t.trim().to_string();
+        }
+        if let Some(e) = enabled {
+            s.sync_enabled = e;
+        }
+        settings::save(&s)?;
+        *state.settings.lock().unwrap() = s;
+    }
+    crate::sync::sync_now_manual(app).await
 }
 
 // ---------- 网页视图（原生子 webview） ----------

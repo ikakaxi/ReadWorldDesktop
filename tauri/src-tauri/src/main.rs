@@ -7,6 +7,7 @@ mod extract;
 mod net;
 mod opml;
 mod settings;
+mod sync;
 
 use std::sync::Mutex;
 
@@ -510,6 +511,9 @@ fn main() {
             ensure_article_webview(app.handle(), saved.proxy_enabled)?;
             // 后台自动刷新调度（间隔变更由 save_settings 重建）
             commands::start_auto_refresh(app.handle());
+            // 跨设备同步：定时检查（未启用或未配置时自动跳过）；
+            // 启动后的首次同步由前端在事件监听就绪后触发，避免首次同步的刷新事件早于监听注册
+            sync::start_periodic(app.handle());
 
             // 广告过滤：按设置加载规则表（缺省/过期时后台下载，失败静默）
             adblock::set_enabled(saved.block_ads);
@@ -606,6 +610,8 @@ fn main() {
             commands::open_external,
             commands::get_settings,
             commands::save_settings,
+            commands::get_sync_status,
+            commands::sync_now,
             commands::pick_opml_file,
             commands::import_opml,
             commands::export_opml,
