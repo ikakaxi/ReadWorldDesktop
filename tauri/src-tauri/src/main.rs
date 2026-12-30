@@ -10,18 +10,39 @@ mod settings;
 mod sync;
 
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 /// 显示并激活主窗口（托盘点击 / 第二次启动唤起共用）。
+/// 注意：主窗口挂载了文章子 webview 后，get_webview_window 会找不到它，需用 get_window。
 fn show_main<R: tauri::Runtime>(app: &impl Manager<R>) {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
     }
+}
+
+/// 托盘左键最近一次打开时间（避免单击/双击事件连续触发时重复激活）。
+static LAST_TRAY_OPEN: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// 从托盘打开主窗口；短时间内的重复调用只执行一次。
+fn open_main_from_tray<R: tauri::Runtime>(app: &impl Manager<R>) {
+    let now = Instant::now();
+    {
+        let mut last = LAST_TRAY_OPEN.lock().unwrap();
+        if last
+            .map(|t| now.saturating_duration_since(t) < Duration::from_millis(350))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        *last = Some(now);
+    }
+    show_main(app);
 }
 
 /// 规范化网页视图使用的代理地址（与 net::build_client 一致：缺省 http://）。
@@ -524,7 +545,7 @@ fn main() {
                 tauri::async_runtime::spawn(adblock::init(saved.proxy_enabled, saved.proxy_address.clone()));
             }
 
-            // 托盘图标：左键双击显示窗口，右键菜单（打开 / 退出）
+            // 托盘图标：左键单击显示窗口，右键菜单（打开 / 退出）
             let open = MenuItem::with_id(app, "open", "打开 Read World", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -538,10 +559,18 @@ fn main() {
                     "quit" => app.exit(0),
                     _ => {}
                 })
-                .on_tray_icon_event(|tray, ev| {
-                    if let TrayIconEvent::DoubleClick { .. } = ev {
-                        show_main(tray.app_handle());
-                    }
+                .on_tray_icon_event(|tray, ev| match ev {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } => open_main_from_tray(tray.app_handle()),
+                    // 连续点击时系统还会派发 DoubleClick，交给去重逻辑忽略
+                    TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => open_main_from_tray(tray.app_handle()),
+                    _ => {}
                 });
             if let Some(icon) = icon {
                 tray = tray.icon(icon);

@@ -363,6 +363,8 @@ fn sync_ready(s: &settings::AppSettings) -> bool {
 }
 
 /// 触发一次后台同步（已在同步则合并为下一轮，不阻塞调用方）。
+/// 由设置中的「自动同步」开关控制：开启且已配置地址/令牌时，
+/// 订阅源、分组、已读/收藏等同步项发生改变后会自动调用。
 pub fn trigger(app: tauri::AppHandle) {
     {
         let state = app.state::<AppState>();

@@ -1988,7 +1988,7 @@ function settingsModal() {
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-tray" ${s.minimize_to_tray ? "checked" : ""}/> 关闭窗口时最小化到托盘</label></div>
     <div class="m-sep"></div>
     <div class="m-section">跨设备同步（仅同步订阅源与已读/收藏状态，不同步本机设置）</div>
-    <div class="m-row"><label class="m-check"><input type="checkbox" id="m-sync-enabled" ${s.sync_enabled ? "checked" : ""}/> 启用跨设备同步</label></div>
+    <div class="m-row"><label class="m-check" title="开启后，订阅源、分组、已读/收藏等同步项发生改变时自动同步到服务器"><input type="checkbox" id="m-sync-enabled" ${s.sync_enabled ? "checked" : ""}/> 自动同步</label></div>
     <div class="m-grid"><span class="m-lbl">服务地址</span><input type="text" id="m-sync-url" class="m-grow" placeholder="http://192.168.100.104:8787" value="${escapeHtml(s.sync_url || "")}"></div>
     <div class="m-grid"><span class="m-lbl">同步令牌</span><input type="text" id="m-sync-token" class="m-grow" placeholder="NAS 上 data/token.txt 的内容" value="${escapeHtml(s.sync_token || "")}"></div>
     <div class="m-sync-row"><span class="m-sync-status" id="m-sync-status">读取同步状态…</span><button class="btn" id="m-sync-now" type="button">立即同步</button></div>

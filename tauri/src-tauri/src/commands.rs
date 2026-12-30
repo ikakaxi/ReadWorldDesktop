@@ -1328,7 +1328,7 @@ pub fn open_external(url: String) -> Result<(), String> {
 /// 窗口标题带未读数（Read World (N)），同步更新托盘 tooltip。
 #[tauri::command]
 pub fn set_title(app: tauri::AppHandle, state: tauri::State<AppState>, total: i64) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(win) = app.get_window("main") {
         let title = if total > 0 {
             format!("Read World ({total})")
         } else {

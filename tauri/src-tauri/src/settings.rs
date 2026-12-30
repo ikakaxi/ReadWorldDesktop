@@ -42,7 +42,8 @@ pub struct AppSettings {
     pub last_selected_id: i64,
     /// 上次打开的文章 id（0 = 无）
     pub last_article_id: i64,
-    /// 跨设备同步（同步订阅源列表与已读/收藏状态；设置本身不参与同步）
+    /// 自动同步：开启后订阅源、分组、已读/收藏等同步项发生改变时自动同步到服务器
+    ///（仅同步订阅源列表与已读/收藏状态；设置本身不参与同步）
     pub sync_enabled: bool,
     pub sync_url: String,
     pub sync_token: String,
