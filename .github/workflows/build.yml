@@ -16,7 +16,7 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x64
-            args: --bundles nsis
+            args: --no-bundle
           - os: macos-latest
             name: macos-universal
             args: --target universal-apple-darwin --bundles dmg
@@ -51,9 +51,7 @@ jobs:
         with:
           name: ReadWorld-Windows-x64
           if-no-files-found: error
-          path: |
-            tauri/src-tauri/target/release/readworld.exe
-            tauri/src-tauri/target/release/bundle/nsis/*.exe
+          path: tauri/src-tauri/target/release/readworld.exe
 
       - name: Upload macOS artifacts
         if: runner.os == 'macOS'
