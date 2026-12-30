@@ -321,7 +321,16 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
   }
   function skipTextContext(el) {
     try {
-      return !!(el.closest && el.closest('nav,aside,header,footer,form,[role="navigation"],[role="complementary"],[role="banner"],[role="contentinfo"]'));
+      if (el.closest && el.closest('nav,aside,header,footer,form,[role="navigation"],[role="complementary"],[role="banner"],[role="contentinfo"]')) return true;
+      // 推荐/侧栏模块常用 div/class 而非语义标签，按类名排除其文本，避免短文正文被侧栏段落稀释
+      var n = el;
+      var guard = 0;
+      while (n && n.nodeType === 1 && n !== document.body && guard++ < 30) {
+        var key = ((n.id || '') + ' ' + (typeof n.className === 'string' ? n.className : '')).toLowerCase();
+        if (/sidebar|side-bar|recommend|related|popular|widget|hot-article|hot-list|(^|[^a-z])right([^a-z]|$)/.test(key)) return true;
+        n = n.parentElement;
+      }
+      return false;
     } catch (e) { return false; }
   }
   // 找正文主容器：统计各段落文本量并累加到祖先，取覆盖最多正文段落的最深祖先。
@@ -343,8 +352,8 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
         n = n.parentElement;
       }
     }
-    if (total < 120) {
-      var sem = root.querySelectorAll('article,main,[role="main"],[itemprop="articleBody"]');
+    if (total === 0) {
+      var sem = root.querySelectorAll('article,[role="main"],[itemprop="articleBody"],main');
       var best = null, bestLen = 0;
       for (var j = 0; j < sem.length; j++) {
         if (!visible(sem[j])) continue;
@@ -356,7 +365,7 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
     }
     var maxScore = 0;
     scores.forEach(function(v){ if (v > maxScore) maxScore = v; });
-    if (maxScore < 120) return null;
+    if (maxScore === 0) return null;
     var bestEl = null, bestDepth = -1, bestArea = Infinity, bestScore = 0;
     scores.forEach(function(v, el) {
       if (v < maxScore * 0.8) return;
@@ -475,15 +484,41 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
   // 阅读窗较窄时把仍超出视口的固定宽度外层容器限制到视口宽度，保证文本自动换行
   var wideRoots = [];
   var fitGutterEl = null;
-  function setFitGutter(el) {
-    if (!el) return;
-    if (fitGutterEl && fitGutterEl !== el) {
+  // 根据当前视口重算左右留白容器：每次扫描先移除旧标记再测真实布局，
+  // 避免按加载中临时宽度误选到站点根节点，也支持窗口缩放后重新判断
+  function refreshGutter(vw) {
+    if (fitGutterEl) {
       try { fitGutterEl.removeAttribute(GUTTER_ATTR); } catch (e) {}
+      fitGutterEl = null;
     }
-    fitGutterEl = el;
-    if (el.getAttribute(GUTTER_ATTR) !== '1') el.setAttribute(GUTTER_ATTR, '1');
+    var target = null;
+    for (var i = 0; i < wideRoots.length; i++) {
+      var u = wideRoots[i];
+      var guard = 0;
+      while (u && u !== document.body && u !== document.documentElement && guard++ < 30) {
+        if (u.nodeType === 1) {
+          if (u.getAttribute(FIT_ATTR) === '1') {
+            target = u;
+          } else {
+            var r = u.getBoundingClientRect();
+            if (r.width > vw + 1 || r.right > vw + 1) {
+              u.setAttribute(FIT_ATTR, '1');
+              target = u;
+            } else {
+              if (r.width >= vw - 1) break;
+              if (r.width >= vw * 0.6 && r.left < 16 && (vw - r.right) < 16) target = u;
+            }
+          }
+        }
+        u = u.parentElement;
+      }
+    }
+    if (target) {
+      fitGutterEl = target;
+      target.setAttribute(GUTTER_ATTR, '1');
+    }
   }
-  function widen(mainCol, sidebars, vw) {
+  function widen(mainCol, sidebars) {
     for (var i = 0; i < sidebars.length; i++) {
       var s = sidebars[i];
       var p = s.parentElement;
@@ -506,22 +541,23 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
         if (n === branch) break;
         n = n.parentElement;
       }
-      var u = branch;
-      var upGuard = 0;
-      var topFit = null;
-      while (u && u !== document.body && u !== document.documentElement && upGuard++ < 30) {
-        if (u.nodeType === 1) {
-          var ur = u.getBoundingClientRect();
-          if (ur.width > vw - 1 || ur.right > vw + 1) {
-            if (u.getAttribute(FIT_ATTR) !== '1') u.setAttribute(FIT_ATTR, '1');
-            topFit = u;
-          }
-        }
-        u = u.parentElement;
-      }
-      // 只给最外层限宽容器保留左右留白，避免正文贴着窗口边缘
-      if (topFit) setFitGutter(topFit);
       if (wideRoots.indexOf(branch) < 0) wideRoots.push(branch);
+    }
+  }
+  // 正文列内仍有固定宽度的子容器（如视频/图片包裹层）宽于视口时，一并限制到容器宽度，
+  // 避免子元素把左右留白撑掉
+  function fitOverflowBlocks(rootEl, vw) {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    var els = rootEl.querySelectorAll('div,section,article,figure,video,img,iframe,table,pre');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.getAttribute(FIT_ATTR) === '1') continue;
+      if (el.closest && el.closest('[' + HIDE_ATTR + ']')) continue;
+      var r;
+      try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.width < vw * 0.5) continue;
+      if (r.right > vw + 1 || r.width > vw + 1) el.setAttribute(FIT_ATTR, '1');
     }
   }
   // 长文本被强制单行（nowrap + 省略号）时，限制为最多两行，避免撑出横向滚动
@@ -544,9 +580,23 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       el.setAttribute(WRAP_ATTR, '1');
     }
   }
-  function scan() {
+  var scanStart = Date.now();
+  function stylesReady() {
+    if (Date.now() - scanStart > 1000) return true;
+    var links = document.querySelectorAll('link[rel="stylesheet"]');
+    for (var i = 0; i < links.length; i++) {
+      if (!links[i].sheet && links[i].media !== 'not all') return false;
+    }
+    return true;
+  }
+  function scan(force) {
     try {
       ensureStyle();
+      // 等 DOM 与样式表就绪后再识别布局，避免按未套样式的临时宽度误判容器/留白
+      if (!force) {
+        if (document.readyState === 'loading') return;
+        if (!stylesReady()) return;
+      }
       var root = document.body;
       if (!root) return;
       var info = findMain(root);
@@ -554,14 +604,18 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       var mainCol = info.el;
       var mainRect = mainCol.getBoundingClientRect();
       if (mainRect.width <= 0 || mainRect.height <= 0) return;
-      var vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
+      var vw = document.documentElement.clientWidth || window.innerWidth || 0;
       if (vw <= 0) return;
       var sidebars = collectSidebars(mainCol, mainRect, root, vw);
       if (sidebars.length) {
-        widen(mainCol, sidebars, vw);
+        widen(mainCol, sidebars);
         for (var i = 0; i < sidebars.length; i++) sidebars[i].setAttribute(HIDE_ATTR, '1');
       }
-      for (var j = 0; j < wideRoots.length; j++) wrapNowrap(wideRoots[j]);
+      if (wideRoots.length) refreshGutter(vw);
+      for (var j = 0; j < wideRoots.length; j++) {
+        wrapNowrap(wideRoots[j]);
+        fitOverflowBlocks(wideRoots[j], vw);
+      }
     } catch (e) {}
   }
   var scheduled = false;
@@ -591,10 +645,10 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
     var early = setInterval(function(){
       tries++;
       try { scan(); } catch (e) {}
-      if (tries >= 20) clearInterval(early);
+      if (tries >= 40) clearInterval(early);
     }, 50);
   }
-  try { window.__rwScanSide = scan; } catch (e) {}
+  try { window.__rwScanSide = function(){ scan(true); }; } catch (e) {}
   if (document.documentElement) boot();
   document.addEventListener('DOMContentLoaded', function(){ boot(); scan(); schedule(); });
   window.addEventListener('load', schedule);
@@ -857,6 +911,10 @@ fn main() {
                                 let _ = app.emit("shield-copy", u.clone());
                             }
                         }
+                    } else if id == "rw-opml-import" {
+                        let _ = app.emit("opml-menu", "import");
+                    } else if id == "rw-opml-export" {
+                        let _ = app.emit("opml-menu", "export");
                     }
                 });
             builder.build()?;
@@ -990,6 +1048,7 @@ fn main() {
             commands::web_reload,
             commands::adblock_pause,
             commands::shield_popup,
+            commands::opml_popup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

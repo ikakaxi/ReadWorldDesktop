@@ -1734,6 +1734,235 @@ static SHIELD_MENU_CLOSED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// 菜单正在弹出中（TrackPopupMenu 模态期间）：新调用直接忽略。
 static SHIELD_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 「导入 / 导出」按钮的原生弹出菜单：跨越主界面与文章子 WebView 的层级，
+/// 始终绘制在网页视图之上，位置固定锚定在按钮下方，不受页面布局/滚动影响。
+static OPML_MENU_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static OPML_MENU_CLOSED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+#[cfg(windows)]
+const OPML_ITEM_IMPORT: u32 = 1;
+#[cfg(windows)]
+const OPML_ITEM_EXPORT: u32 = 2;
+#[cfg(windows)]
+const OPML_MENU_SUBCLASS_ID: usize = 0x5257_4F50;
+#[cfg(windows)]
+static OPML_MENU_SCALE_MILLI: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1000);
+
+#[cfg(windows)]
+fn opml_menu_label(item_id: u32) -> Option<&'static str> {
+    if item_id == OPML_ITEM_IMPORT {
+        Some("导入 OPML")
+    } else if item_id == OPML_ITEM_EXPORT {
+        Some("导出 OPML")
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+unsafe fn create_opml_menu_font(scale: f64) -> windows::Win32::Graphics::Gdi::HFONT {
+    use windows::core::w;
+    use windows::Win32::Graphics::Gdi::{
+        CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE,
+        FW_NORMAL, OUT_DEFAULT_PRECIS, VARIABLE_PITCH,
+    };
+    let height = -((13.0 * scale).round() as i32).max(9);
+    CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        (FF_DONTCARE.0 as u32) | (VARIABLE_PITCH.0 as u32),
+        w!("Microsoft YaHei UI"),
+    )
+}
+
+/// 紧凑 owner-draw 原生菜单：宽度按菜单文本实测尺寸 + 小内边距计算，
+/// 避免系统默认菜单的大块图标/勾选留白导致菜单过宽。
+#[cfg(windows)]
+unsafe extern "system" fn opml_menu_subclass_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    umsg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _uidsubclass: usize,
+    _dwrefdata: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{COLORREF, LRESULT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC, GetSysColor, ReleaseDC,
+        SelectObject, SetBkMode, SetTextColor, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_MENU,
+        COLOR_MENUTEXT, DT_CALCRECT, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HGDIOBJ,
+        TRANSPARENT,
+    };
+    use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_MENU};
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_DRAWITEM, WM_MEASUREITEM};
+
+    let scale = OPML_MENU_SCALE_MILLI.load(Ordering::Relaxed) as f64 / 1000.0;
+    if umsg == WM_MEASUREITEM {
+        let mis = &mut *(lparam.0 as *mut MEASUREITEMSTRUCT);
+        if mis.CtlType == ODT_MENU {
+            if let Some(label) = opml_menu_label(mis.itemID) {
+                let font = create_opml_menu_font(scale);
+                let hdc = GetDC(None);
+                let old = SelectObject(hdc, HGDIOBJ(font.0));
+                let mut text: Vec<u16> = label.encode_utf16().collect();
+                let mut rc = RECT::default();
+                DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut rc,
+                    DT_SINGLELINE | DT_NOPREFIX | DT_CALCRECT,
+                );
+                let pad_x = ((10.0 * scale).round() as i32).max(8);
+                let pad_y = ((6.0 * scale).round() as i32).max(4);
+                mis.itemWidth = (rc.right - rc.left + pad_x * 2).max(1) as u32;
+                mis.itemHeight = (rc.bottom - rc.top + pad_y * 2).max(1) as u32;
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                ReleaseDC(None, hdc);
+                return LRESULT(1);
+            }
+        }
+    } else if umsg == WM_DRAWITEM {
+        let dis = &*(lparam.0 as *mut DRAWITEMSTRUCT);
+        if dis.CtlType == ODT_MENU {
+            if let Some(label) = opml_menu_label(dis.itemID) {
+                let selected = (dis.itemState.0 & ODS_SELECTED.0) != 0;
+                let bg = if selected {
+                    GetSysColor(COLOR_HIGHLIGHT)
+                } else {
+                    GetSysColor(COLOR_MENU)
+                };
+                let fg = if selected {
+                    GetSysColor(COLOR_HIGHLIGHTTEXT)
+                } else {
+                    GetSysColor(COLOR_MENUTEXT)
+                };
+                let brush = CreateSolidBrush(COLORREF(bg));
+                FillRect(dis.hDC, &dis.rcItem, brush);
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+                let font = create_opml_menu_font(scale);
+                let old = SelectObject(dis.hDC, HGDIOBJ(font.0));
+                SetBkMode(dis.hDC, TRANSPARENT);
+                SetTextColor(dis.hDC, COLORREF(fg));
+                let mut text: Vec<u16> = label.encode_utf16().collect();
+                let pad_x = ((10.0 * scale).round() as i32).max(8);
+                let mut rc = dis.rcItem;
+                rc.left += pad_x;
+                rc.right -= pad_x;
+                DrawTextW(
+                    dis.hDC,
+                    &mut text,
+                    &mut rc,
+                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
+                );
+                SelectObject(dis.hDC, old);
+                let _ = DeleteObject(HGDIOBJ(font.0));
+                return LRESULT(1);
+            }
+        }
+    }
+    DefSubclassProc(hwnd, umsg, wparam, lparam)
+}
+
+#[tauri::command]
+pub fn opml_popup(app: tauri::AppHandle, x: f64, y: f64) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let err = |e: tauri::Error| e.to_string();
+    // 菜单开着（点击穿透）或刚关闭：忽略重复弹出
+    if OPML_MENU_OPEN.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if let Some(t) = *OPML_MENU_CLOSED.lock().unwrap() {
+        if t.elapsed() < std::time::Duration::from_millis(300) {
+            return Ok(());
+        }
+    }
+    let win = app.get_window("main").ok_or("主窗口不存在")?;
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetSystemMetrics, SetForegroundWindow,
+            TrackPopupMenu, MF_OWNERDRAW, SM_CXFULLSCREEN, TPM_RETURNCMD, TPM_RIGHTALIGN,
+        };
+        let scale = win.scale_factor().map_err(err)?;
+        OPML_MENU_SCALE_MILLI.store((scale * 1000.0).round() as u32, Ordering::Relaxed);
+        let pos = win.outer_position().map_err(err)?;
+        let px = pos.x as f64 + x * scale;
+        let py = pos.y as f64 + y * scale;
+        let hwnd = win.hwnd().map_err(err)?;
+        unsafe {
+            let hmenu = CreatePopupMenu().map_err(|e| e.to_string())?;
+            let append = |id: u32| -> Result<(), String> {
+                AppendMenuW(hmenu, MF_OWNERDRAW, id as usize, PCWSTR::null())
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = append(OPML_ITEM_IMPORT).and_then(|_| append(OPML_ITEM_EXPORT)) {
+                let _ = DestroyMenu(hmenu);
+                return Err(e);
+            }
+            let screen_right = GetSystemMetrics(SM_CXFULLSCREEN);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(opml_menu_subclass_proc),
+                OPML_MENU_SUBCLASS_ID,
+                0,
+            );
+            OPML_MENU_OPEN.store(true, Ordering::SeqCst);
+            let res = TrackPopupMenu(
+                hmenu,
+                TPM_RIGHTALIGN | TPM_RETURNCMD,
+                px.min(screen_right as f64) as i32,
+                py as i32,
+                Some(0),
+                hwnd,
+                None,
+            );
+            OPML_MENU_OPEN.store(false, Ordering::SeqCst);
+            *OPML_MENU_CLOSED.lock().unwrap() = Some(std::time::Instant::now());
+            let _ = RemoveWindowSubclass(hwnd, Some(opml_menu_subclass_proc), OPML_MENU_SUBCLASS_ID);
+            let _ = DestroyMenu(hmenu);
+            if res.0 as u32 == OPML_ITEM_IMPORT {
+                let _ = app.emit("opml-menu", "import");
+            } else if res.0 as u32 == OPML_ITEM_EXPORT {
+                let _ = app.emit("opml-menu", "export");
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        use tauri::menu::{Menu, MenuItem};
+        let menu = Menu::new(&app).map_err(err)?;
+        let import = MenuItem::with_id(&app, "rw-opml-import", "导入 OPML", true, None::<&str>)
+            .map_err(err)?;
+        let export = MenuItem::with_id(&app, "rw-opml-export", "导出 OPML", true, None::<&str>)
+            .map_err(err)?;
+        menu.append(&import).map_err(err)?;
+        menu.append(&export).map_err(err)?;
+        use tauri::menu::ContextMenu as _;
+        let _ = (x, y);
+        menu.popup_at(win, tauri::LogicalPosition::new(x, y))
+            .map_err(|e| e.to_string())
+    }
+}
+
 /// 点盾牌：弹原生下拉菜单。
 /// 第一项固定暂停/恢复，下面是本次页面已拦截的 URL 列表（点击复制）。
 /// 选择结果通过 shield-toggle / shield-copy 事件回传前端。

@@ -1206,15 +1206,21 @@ function showMenu(x, y, items) {
     const overlaps = (l, t) => l < child.right && l + rect.width > child.left && t < child.bottom && t + rect.height > child.top;
     if (overlaps(left, top)) {
       const candidates = [
-        { left: child.left - rect.width - 8, top },
-        { left: child.right + 8, top },
         { left, top: child.top - rect.height - 8 },
         { left, top: child.bottom + 8 },
+        { left: child.left - rect.width - 8, top },
+        { left: child.right + 8, top },
       ];
+      // 优先选离原触发位置最近的不遮挡位置，避免右上角菜单被整体甩到最左侧
+      let best = null;
+      let bestDist = Infinity;
       for (const c of candidates) {
         if (c.left < 4 || c.top < 4 || c.left + rect.width > window.innerWidth - 4 || c.top + rect.height > window.innerHeight - 4) continue;
-        if (!overlaps(c.left, c.top)) { left = c.left; top = c.top; break; }
+        if (overlaps(c.left, c.top)) continue;
+        const dist = Math.abs(c.left - left) + Math.abs(c.top - top);
+        if (dist < bestDist) { best = c; bestDist = dist; }
       }
+      if (best) { left = best.left; top = best.top; }
     }
   }
   menu.style.left = left + "px";
@@ -2181,15 +2187,15 @@ $("btn-opml").addEventListener("click", (e) => {
   }
   // 导入/导出进行中（含对话框刚关、结果未回）不开菜单，防合成点击重弹菜单/对话框
   if (_opmlBusy) { e.stopPropagation(); return; }
-  const menu = $("ctx-menu");
-  // 再点一次按钮收起下拉（否则菜单不消失）
-  if (menu.classList.contains("show")) { hideMenu(); e.stopPropagation(); return; }
   const r = e.currentTarget.getBoundingClientRect();
-  showMenu(r.left, r.bottom + 4, [
-    { label: "导入 OPML", action: importOpml },
-    { label: "导出 OPML", action: exportOpml },
-  ]);
+  // 原生紧凑弹出菜单：位于文章子 WebView 之上，宽度贴合文字，固定锚定在按钮下方
+  invoke("opml_popup", { x: r.right, y: r.bottom + 4 })
+    .catch((err) => setStatus("打开菜单失败：" + err));
   e.stopPropagation();
+});
+listen("opml-menu", (e) => {
+  if (e.payload === "import") importOpml();
+  else if (e.payload === "export") exportOpml();
 });
 
 function setOpmlImporting(on) {
