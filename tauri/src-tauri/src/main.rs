@@ -278,6 +278,317 @@ const HIDE_FLOATS_JS: &str = r##"(function(){
   setTimeout(schedule, 3000);
 })();"##;
 
+/// 隐藏网页右侧推荐/侧栏并加宽正文的注入脚本。
+/// 思路：按段落文本量找出正文主容器；沿主容器祖先链检查并排的右侧兄弟列（另补充
+/// aside / role=complementary / sidebar 语义节点），只隐藏位于正文右侧、宽度较窄、
+/// 不含正文内容的侧栏；再把正文所在列及其内部限宽容器标记为占满原栏位（含被隐藏
+/// 侧栏腾出的空间），实现隐藏右栏后正文变宽。用户可在文章顶部按钮关闭并刷新。
+const HIDE_SIDEBARS_JS: &str = r##"(function(){
+  if (window.__rwHideSidebar) return;
+  window.__rwHideSidebar = true;
+  var STYLE_ID = 'rw-hide-side-style';
+  var HIDE_ATTR = 'data-rw-hide-side';
+  var WIDE_ATTR = 'data-rw-widen';
+  var FIT_ATTR = 'data-rw-fit';
+  var WRAP_ATTR = 'data-rw-wrap';
+  function ensureStyle() {
+    if (document.getElementById(STYLE_ID)) return;
+    var root = document.head || document.documentElement;
+    if (!root) return;
+    var s = document.createElement('style');
+    s.id = STYLE_ID;
+    s.textContent =
+      'html,body{min-width:0!important;overflow-x:clip!important;}' +
+      '[' + HIDE_ATTR + '="1"]{display:none!important;}' +
+      '[' + WIDE_ATTR + '="1"]{width:100%!important;max-width:100%!important;min-width:0!important;flex:1 1 auto!important;box-sizing:border-box!important;overflow-wrap:break-word!important;}' +
+      '[' + WIDE_ATTR + '="1"] p,[' + WIDE_ATTR + '="1"] li,[' + WIDE_ATTR + '="1"] blockquote,[' + WIDE_ATTR + '="1"] h1,[' + WIDE_ATTR + '="1"] h2,[' + WIDE_ATTR + '="1"] h3,[' + WIDE_ATTR + '="1"] h4,[' + WIDE_ATTR + '="1"] a,[' + WIDE_ATTR + '="1"] span{overflow-wrap:break-word!important;word-break:break-word!important;}' +
+      '[' + WIDE_ATTR + '="1"] img,[' + WIDE_ATTR + '="1"] video,[' + WIDE_ATTR + '="1"] iframe,[' + WIDE_ATTR + '="1"] table{max-width:100%!important;}' +
+      '[' + WIDE_ATTR + '="1"] pre{max-width:100%!important;overflow-x:auto!important;}' +
+      '[' + FIT_ATTR + '="1"]{max-width:100%!important;min-width:0!important;box-sizing:border-box!important;}' +
+      '[' + WRAP_ATTR + '="1"]{display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:2!important;white-space:normal!important;overflow:hidden!important;text-overflow:clip!important;max-height:3.2em!important;word-break:break-word!important;overflow-wrap:break-word!important;}';
+    root.appendChild(s);
+  }
+  function visible(el) {
+    try {
+      if (!el || !el.isConnected) return false;
+      var cs = window.getComputedStyle(el);
+      if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
+      var r = el.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    } catch (e) { return false; }
+  }
+  function skipTextContext(el) {
+    try {
+      return !!(el.closest && el.closest('nav,aside,header,footer,form,[role="navigation"],[role="complementary"],[role="banner"],[role="contentinfo"]'));
+    } catch (e) { return false; }
+  }
+  // 找正文主容器：统计各段落文本量并累加到祖先，取覆盖最多正文段落的最深祖先。
+  function findMain(root) {
+    var ps = root.querySelectorAll('p,blockquote,pre');
+    var scores = new Map();
+    var total = 0;
+    for (var i = 0; i < ps.length; i++) {
+      var p = ps[i];
+      if (skipTextContext(p)) continue;
+      var t = (p.innerText || p.textContent || '').trim();
+      if (t.length < 20) continue;
+      if (!p.getClientRects || p.getClientRects().length === 0) continue;
+      var len = t.length;
+      total += len;
+      var n = p.parentElement;
+      while (n && n.nodeType === 1 && n !== document.documentElement) {
+        scores.set(n, (scores.get(n) || 0) + len);
+        n = n.parentElement;
+      }
+    }
+    if (total < 120) {
+      var sem = root.querySelectorAll('article,main,[role="main"],[itemprop="articleBody"]');
+      var best = null, bestLen = 0;
+      for (var j = 0; j < sem.length; j++) {
+        if (!visible(sem[j])) continue;
+        var l = (sem[j].innerText || '').trim().length;
+        if (l > bestLen) { bestLen = l; best = sem[j]; }
+      }
+      if (best) return { el: best, textLen: bestLen };
+      return null;
+    }
+    var maxScore = 0;
+    scores.forEach(function(v){ if (v > maxScore) maxScore = v; });
+    if (maxScore < 120) return null;
+    var bestEl = null, bestDepth = -1, bestArea = Infinity, bestScore = 0;
+    scores.forEach(function(v, el) {
+      if (v < maxScore * 0.8) return;
+      if (el === document.body || el === document.documentElement) return;
+      if (!visible(el)) return;
+      var r = el.getBoundingClientRect();
+      var depth = 0, x = el;
+      while (x) { depth++; x = x.parentElement; }
+      var area = r.width * r.height;
+      if (depth > bestDepth || (depth === bestDepth && area < bestArea)) {
+        bestEl = el; bestDepth = depth; bestArea = area; bestScore = v;
+      }
+    });
+    if (!bestEl) return null;
+    return { el: bestEl, textLen: bestScore };
+  }
+  function isNavLikeEl(el) {
+    try {
+      var tag = el.tagName;
+      if (tag === 'NAV' || tag === 'HEADER' || tag === 'FOOTER' || tag === 'MAIN' || tag === 'HTML' || tag === 'BODY') return true;
+      var role = el.getAttribute('role') || '';
+      if (role === 'navigation' || role === 'banner' || role === 'contentinfo' || role === 'main') return true;
+    } catch (e) {}
+    return false;
+  }
+  function hasContentRoot(el) {
+    try { return !!(el.querySelector && el.querySelector('main,article,[role="main"]')); } catch (e) { return false; }
+  }
+  function looksLikeBody(el) {
+    try {
+      if (el.querySelector && el.querySelector('article,main,[role="main"]')) return true;
+      var ps = el.querySelectorAll('p');
+      var n = 0;
+      for (var i = 0; i < ps.length; i++) {
+        if (skipTextContext(ps[i])) continue;
+        n += (ps[i].innerText || ps[i].textContent || '').trim().length;
+        if (n > 500) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+  function sidebarRectOk(el, mainRect, layoutW) {
+    if (!visible(el)) return null;
+    var r = el.getBoundingClientRect();
+    if (r.width < 90 || r.width > Math.min(560, layoutW * 0.45)) return null;
+    if (r.height < 80) return null;
+    if (r.left < mainRect.left + mainRect.width * 0.5) return null;
+    if (r.left < layoutW * 0.4) return null;
+    return r;
+  }
+  function collectSidebars(mainCol, mainRect, root, vw) {
+    var layoutW = Math.max(vw, root.scrollWidth || 0, (document.documentElement && document.documentElement.scrollWidth) || 0);
+    var cands = [];
+    function add(el) { if (el && cands.indexOf(el) < 0) cands.push(el); }
+    // 沿主容器祖先链找与正文列并排的右侧兄弟列
+    var n = mainCol;
+    var depthGuard = 0;
+    while (n && n.parentElement && n !== document.body && depthGuard++ < 30) {
+      var parent = n.parentElement;
+      if (parent === document.documentElement) break;
+      var branchRect = n.getBoundingClientRect();
+      var kids = parent.children;
+      for (var i = 0; i < kids.length; i++) {
+        var k = kids[i];
+        if (k === n || k.nodeType !== 1) continue;
+        if (isNavLikeEl(k) || hasContentRoot(k)) continue;
+        var tag = k.tagName;
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK' || tag === 'NOSCRIPT' || tag === 'IFRAME') continue;
+        var r = sidebarRectOk(k, mainRect, layoutW);
+        if (!r) continue;
+        if (r.left < branchRect.right - Math.max(16, branchRect.width * 0.06)) continue;
+        if (r.width > branchRect.width * 0.85) continue;
+        if (looksLikeBody(k)) continue;
+        add(k);
+      }
+      n = parent;
+    }
+    // 补充语义上的侧栏节点（aside / complementary / sidebar）
+    var sems = root.querySelectorAll('aside,[role="complementary"],[class*="sidebar" i],[id*="sidebar" i],[class*="side-bar" i]');
+    for (var j = 0; j < sems.length; j++) {
+      var el = sems[j];
+      if (el === mainCol || (el.contains && el.contains(mainCol)) || (mainCol && mainCol.contains(el))) continue;
+      if (isNavLikeEl(el) || hasContentRoot(el)) continue;
+      if (!sidebarRectOk(el, mainRect, layoutW)) {
+        // 窄屏响应式布局可能把侧栏移到正文下方：语义明确的侧栏也隐藏
+        var role2 = el.getAttribute('role') || '';
+        var cls2 = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+        var explicit = el.tagName === 'ASIDE' || role2 === 'complementary' || /sidebar|side-bar/.test(cls2);
+        if (!explicit) continue;
+        var er = el.getBoundingClientRect();
+        if (er.width < 160 || er.height < 80) continue;
+        if (er.top < mainRect.bottom - 80) continue;
+        try { if (el.closest && el.closest('footer,header,nav')) continue; } catch (e) {}
+      }
+      if (looksLikeBody(el)) continue;
+      add(el);
+    }
+    // 只保留最外层候选，避免嵌套子侧栏残留占位
+    var out = [];
+    for (var a = 0; a < cands.length; a++) {
+      var el2 = cands[a], nested = false;
+      for (var b = 0; b < cands.length; b++) {
+        if (a === b) continue;
+        if (cands[b].contains && cands[b].contains(el2)) { nested = true; break; }
+      }
+      if (!nested) out.push(el2);
+    }
+    return out;
+  }
+  function directChildContaining(parent, child) {
+    var n = child;
+    while (n && n.parentElement && n.parentElement !== parent) n = n.parentElement;
+    return n && n.parentElement === parent ? n : null;
+  }
+  // 把正文所在列及其内部限宽容器标记为占满；侧栏隐藏后其原栏位归正文；
+  // 阅读窗较窄时把仍超出视口的固定宽度外层容器限制到视口宽度，保证文本自动换行
+  var wideRoots = [];
+  function widen(mainCol, sidebars, vw) {
+    for (var i = 0; i < sidebars.length; i++) {
+      var s = sidebars[i];
+      var p = s.parentElement;
+      var branch = null;
+      while (p && p !== document.documentElement) {
+        var contains = false;
+        try { contains = p.contains(mainCol); } catch (e) {}
+        if (contains) { branch = directChildContaining(p, mainCol); break; }
+        p = p.parentElement;
+      }
+      if (!p || !branch) continue;
+      if (branch === document.body || branch === document.documentElement) continue;
+      if (branch === s || (branch.contains && branch.contains(s))) continue;
+      var n = mainCol;
+      var guard = 0;
+      while (n && guard++ < 40) {
+        if (n.nodeType === 1 && n !== document.body && n !== document.documentElement) {
+          if (n.getAttribute(WIDE_ATTR) !== '1') n.setAttribute(WIDE_ATTR, '1');
+        }
+        if (n === branch) break;
+        n = n.parentElement;
+      }
+      var u = branch;
+      var upGuard = 0;
+      while (u && u !== document.body && u !== document.documentElement && upGuard++ < 30) {
+        if (u.nodeType === 1) {
+          var ur = u.getBoundingClientRect();
+          if (ur.width > vw - 1 || ur.right > vw + 1) {
+            if (u.getAttribute(FIT_ATTR) !== '1') u.setAttribute(FIT_ATTR, '1');
+          }
+        }
+        u = u.parentElement;
+      }
+      if (wideRoots.indexOf(branch) < 0) wideRoots.push(branch);
+    }
+  }
+  // 长文本被强制单行（nowrap + 省略号）时，限制为最多两行，避免撑出横向滚动
+  function wrapNowrap(rootEl) {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    var els = rootEl.querySelectorAll('span,div,p,a,strong,em,b,small,figcaption,h1,h2,h3,h4,li');
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.getAttribute(WRAP_ATTR) === '1') continue;
+      if (el.childElementCount > 0) continue;
+      if (!el.getClientRects || el.getClientRects().length === 0) continue;
+      var txt = (el.textContent || '').trim();
+      if (txt.length < 40) continue;
+      try {
+        if (el.closest && el.closest('button,input,textarea,select,code,pre,script,style')) continue;
+        var cs = window.getComputedStyle(el);
+        if (!cs || cs.whiteSpace !== 'nowrap') continue;
+        if (el.scrollWidth <= el.clientWidth + 8) continue;
+      } catch (e) { continue; }
+      el.setAttribute(WRAP_ATTR, '1');
+    }
+  }
+  function scan() {
+    try {
+      ensureStyle();
+      var root = document.body;
+      if (!root) return;
+      var info = findMain(root);
+      if (!info) return;
+      var mainCol = info.el;
+      var mainRect = mainCol.getBoundingClientRect();
+      if (mainRect.width <= 0 || mainRect.height <= 0) return;
+      var vw = Math.max(document.documentElement.clientWidth || 0, window.innerWidth || 0);
+      if (vw <= 0) return;
+      var sidebars = collectSidebars(mainCol, mainRect, root, vw);
+      if (sidebars.length) {
+        widen(mainCol, sidebars, vw);
+        for (var i = 0; i < sidebars.length; i++) sidebars[i].setAttribute(HIDE_ATTR, '1');
+      }
+      for (var j = 0; j < wideRoots.length; j++) wrapNowrap(wideRoots[j]);
+    } catch (e) {}
+  }
+  var scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    // 下一帧绘制前完成扫描，动态插入的推荐栏不会先闪现再隐藏
+    if (window.requestAnimationFrame) {
+      window.requestAnimationFrame(function(){ scheduled = false; scan(); });
+    } else {
+      setTimeout(function(){ scheduled = false; scan(); }, 16);
+    }
+  }
+  var booted = false;
+  function boot() {
+    if (booted) return;
+    booted = true;
+    ensureStyle();
+    scan();
+    try {
+      var mo = new MutationObserver(schedule);
+      mo.observe(document.documentElement || document, { childList: true, subtree: true });
+      setTimeout(function(){ try { mo.disconnect(); } catch (e) {} }, 8000);
+    } catch (e) {}
+    // 样式表尚未就绪时反复尝试，赶在首帧揭示前完成隐藏
+    var tries = 0;
+    var early = setInterval(function(){
+      tries++;
+      try { scan(); } catch (e) {}
+      if (tries >= 20) clearInterval(early);
+    }, 50);
+  }
+  try { window.__rwScanSide = scan; } catch (e) {}
+  if (document.documentElement) boot();
+  document.addEventListener('DOMContentLoaded', function(){ boot(); scan(); schedule(); });
+  window.addEventListener('load', schedule);
+  window.addEventListener('resize', schedule, { passive: true });
+  setTimeout(scan, 300);
+  setTimeout(scan, 1200);
+  setTimeout(scan, 3000);
+})();"##;
+
 /// 创建网页子 webview（挂在主窗口下，初始隐藏在窗口外）。
 fn build_article_webview(
     app: &tauri::AppHandle,
@@ -307,7 +618,7 @@ fn build_article_webview(
     // 并把仍卡住的样式表移出渲染阻塞集（media='not all'，加载完自动恢复）——
     // Chromium 会对未加载完的 <head> 样式表封锁首帧绘制，被墙字体
     //（fonts.googleapis.com 等）永远不返回，页面就一直白屏无法滚动；6 秒硬上限
-    .initialization_script("try{history.scrollRestoration='manual';window.scrollTo(0,0);}catch(e){}try{var __d=document.documentElement;__d.style.visibility='hidden';var __ok=function(){if(document.readyState==='loading')return false;var ls=document.querySelectorAll('link[rel=stylesheet]');for(var i=0;i<ls.length;i++){if(!ls[i].sheet)return false;}return true;};var __r=function(){clearInterval(__p);__d.style.visibility='';};var __p=setInterval(function(){if(__ok())__r();},60);var __fix=function(){var ls=document.querySelectorAll('link[rel=stylesheet]');for(var i=0;i<ls.length;i++){if(!ls[i].sheet&&!ls[i].__rwF){ls[i].__rwF=1;ls[i].media='not all';ls[i].addEventListener('load',function(){this.media='all';});}}};document.addEventListener('DOMContentLoaded',function(){setTimeout(function(){__fix();__r();},1500);});setTimeout(function(){__fix();__r();},6000);}catch(e){}")
+    .initialization_script("try{history.scrollRestoration='manual';window.scrollTo(0,0);}catch(e){}try{var __d=document.documentElement;__d.style.visibility='hidden';var __ok=function(){if(document.readyState==='loading')return false;var ls=document.querySelectorAll('link[rel=stylesheet]');for(var i=0;i<ls.length;i++){if(!ls[i].sheet)return false;}return true;};var __r=function(){clearInterval(__p);try{if(window.__rwScanSide)window.__rwScanSide();}catch(e){}__d.style.visibility='';};var __p=setInterval(function(){if(__ok())__r();},60);var __fix=function(){var ls=document.querySelectorAll('link[rel=stylesheet]');for(var i=0;i<ls.length;i++){if(!ls[i].sheet&&!ls[i].__rwF){ls[i].__rwF=1;ls[i].media='not all';ls[i].addEventListener('load',function(){this.media='all';});}}};document.addEventListener('DOMContentLoaded',function(){setTimeout(function(){__fix();__r();},1500);});setTimeout(function(){__fix();__r();},6000);}catch(e){}")
     .initialization_script(PAGE_HOOK_JS)
     // 注：Tauri 的 on_web_resource_request 只对应用自身资源（自定义协议）生效，
     // 外部网站请求不经过它，广告拦截/挂死资源处理在下方 WebView2 COM 全量过滤器里做
@@ -323,14 +634,20 @@ fn build_article_webview(
             if let Some(js) = adblock::cosmetic_js(&host) {
                 let _ = wv.eval(&js);
             }
-            let (hide_floaters, dark_mode) = app_handle2
+            let (optimize_page, dark_mode) = app_handle2
                 .state::<commands::AppState>()
                 .settings
                 .lock()
-                .map(|s| (s.hide_floaters, s.theme == "深色" && s.web_dark_mode))
+                .map(|s| {
+                    (
+                        s.optimize_page,
+                        s.theme == "深色" && s.web_dark_mode,
+                    )
+                })
                 .unwrap_or((true, false));
-            if hide_floaters {
+            if optimize_page {
                 let _ = wv.eval(HIDE_FLOATS_JS);
+                let _ = wv.eval(HIDE_SIDEBARS_JS);
             }
             if dark_mode {
                 let _ = wv.eval(DARK_WEB_JS);

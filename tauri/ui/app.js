@@ -804,13 +804,13 @@ function updateReaderButtons() {
   $("btn-open-web").innerHTML = icon("external");
   $("btn-copy").innerHTML = icon("link");
   $("btn-retry").innerHTML = icon("refresh");
-  // 隐藏浮框开关（默认开启）
-  const hideFloat = !state.settings || state.settings.hide_floaters !== false;
-  const floatBtn = $("btn-hide-float");
-  floatBtn.classList.toggle("on", hideFloat);
-  floatBtn.title = hideFloat
-    ? "隐藏网页浮框：已开启（点击关闭并刷新当前页）"
-    : "隐藏网页浮框：已关闭（点击开启并刷新当前页）";
+  // 优化页面开关（默认开启）：隐藏浮框、隐藏右侧推荐栏并加宽正文
+  const optimize = !state.settings || state.settings.optimize_page !== false;
+  const optimizeBtn = $("btn-optimize");
+  optimizeBtn.classList.toggle("on", optimize);
+  optimizeBtn.title = optimize
+    ? "优化页面：已开启（隐藏浮框与右侧推荐栏，并加宽正文；点击关闭并刷新当前页）"
+    : "优化页面：已关闭（点击开启并刷新当前页）";
   const fullBtn = $("btn-web-full");
   fullBtn.classList.toggle("on", !!state.webFull);
   fullBtn.title = state.webFull
@@ -1015,20 +1015,20 @@ $("btn-copy").addEventListener("click", async () => {
 });
 
 $("btn-web-full").addEventListener("click", toggleWebFull);
-$("btn-hide-float").addEventListener("click", async () => {
+$("btn-optimize").addEventListener("click", async () => {
   if (!state.settings) return;
-  const currentlyOn = state.settings.hide_floaters !== false;
-  state.settings.hide_floaters = !currentlyOn;
+  const currentlyOn = state.settings.optimize_page !== false;
+  state.settings.optimize_page = !currentlyOn;
   updateReaderButtons();
   await saveSettings();
-  const on = state.settings.hide_floaters !== false;
+  const on = state.settings.optimize_page !== false;
   const a = state.current;
   if (state.settings.reader_web_mode && a && a.url) {
     showLoadBar();
     invoke("web_reload").catch(() => { hideLoadBar(); });
-    setStatus(on ? "已开启隐藏浮框，正在刷新页面…" : "已关闭隐藏浮框，正在刷新页面…");
+    setStatus(on ? "已开启优化页面，正在刷新页面…" : "已关闭优化页面，正在刷新页面…");
   } else {
-    setStatus(on ? "已开启隐藏浮框（网页视图生效）" : "已关闭隐藏浮框（网页视图生效）");
+    setStatus(on ? "已开启优化页面（网页视图生效）" : "已关闭优化页面（网页视图生效）");
   }
 });
 
@@ -1970,6 +1970,7 @@ function settingsModal() {
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-markread" ${s.mark_read_on_open ? "checked" : ""}/> 打开文章时自动标为已读</label></div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-sync" ${s.sync_feed_selection ? "checked" : ""}/> 选中文章时同步选中侧栏订阅源</label></div>
     <div class="m-row"><label class="m-check"><input type="checkbox" id="m-webdark" ${s.web_dark_mode !== false ? "checked" : ""}/> 网页深色模式（跟随应用深色主题启用）</label></div>
+    <div class="m-row"><label class="m-check"><input type="checkbox" id="m-optimize" ${s.optimize_page !== false ? "checked" : ""}/> 优化页面（隐藏浮框与右侧推荐栏，并加宽正文）</label></div>
     <div class="m-grid"><span class="m-lbl">自动刷新</span><select id="s-interval">${intervalOpts}</select></div>
     <div class="m-sep"></div>
     <div class="m-section">网络</div>
@@ -2073,11 +2074,13 @@ function settingsModal() {
   $("m-cancel").onclick = closeModal;
   $("m-ok").onclick = () => {
     const oldDark = s.theme === "深色" && s.web_dark_mode !== false;
+    const oldOptimize = s.optimize_page !== false;
     s.theme = $("s-theme").value;
     s.accent_index = Number($("s-accent").value);
     s.mark_read_on_open = $("m-markread").checked;
     s.sync_feed_selection = $("m-sync").checked;
     s.web_dark_mode = $("m-webdark").checked;
+    s.optimize_page = $("m-optimize").checked;
     s.refresh_interval_minutes = Number($("s-interval").value);
     s.proxy_enabled = $("m-proxy-on").checked;
     s.proxy_address = $("m-proxy-addr").value.trim();
@@ -2092,14 +2095,15 @@ function settingsModal() {
     s.sync_url = $("m-sync-url").value.trim();
     s.sync_token = $("m-sync-token").value.trim();
     const newDark = s.theme === "深色" && s.web_dark_mode !== false;
+    const newOptimize = s.optimize_page !== false;
     saveSettings().then(() => {
       applyTheme();
       applyReaderModeUI();
       updateReaderButtons();
       closeModal();
       loadTree();
-      // 深浅色/网页深色模式变化时重载当前网页视图使注入样式生效
-      if (oldDark !== newDark && state.settings.reader_web_mode && state.webShowing) {
+      // 深浅色/网页深色模式/优化页面变化时重载当前网页视图使注入样式生效
+      if ((oldDark !== newDark || oldOptimize !== newOptimize) && state.settings.reader_web_mode && state.webShowing) {
         showLoadBar();
         invoke("web_reload").catch(() => hideLoadBar());
       }

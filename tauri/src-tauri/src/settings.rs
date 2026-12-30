@@ -15,8 +15,10 @@ pub struct AppSettings {
     pub proxy_address: String,
     pub proxy_enabled: bool,
     pub block_ads: bool,
-    /// 网页视图隐藏网页内的固定/悬浮浮框（弹窗、悬浮工具条等）
-    pub hide_floaters: bool,
+    /// 优化页面：网页视图隐藏浮框（弹窗、悬浮工具条等）、隐藏右侧推荐/侧栏，
+    /// 并让正文区域加宽占满原栏位。旧设置项 hide_floaters 读取时兼容映射到此项。
+    #[serde(alias = "hide_floaters")]
+    pub optimize_page: bool,
     pub sidebar_width: f64,
     pub list_width: f64,
     pub sidebar_visible: bool,
@@ -62,7 +64,7 @@ impl Default for AppSettings {
             proxy_address: String::new(),
             proxy_enabled: false,
             block_ads: true,
-            hide_floaters: true,
+            optimize_page: true,
             sidebar_width: 260.0,
             list_width: 340.0,
             sidebar_visible: true,
@@ -140,7 +142,7 @@ mod tests {
         assert!(s.proxy_address.is_empty());
         assert!(!s.proxy_enabled);
         assert!(s.block_ads);
-        assert!(s.hide_floaters);
+        assert!(s.optimize_page);
         assert_eq!(s.sidebar_width, 260.0);
         assert_eq!(s.list_width, 340.0);
         assert!(s.sidebar_visible);
@@ -182,7 +184,7 @@ mod tests {
             proxy_address: "http://127.0.0.1:7890".into(),
             proxy_enabled: true,
             block_ads: false,
-            hide_floaters: false,
+            optimize_page: false,
             sidebar_width: 300.0,
             list_width: 380.0,
             sidebar_visible: false,
@@ -219,5 +221,11 @@ mod tests {
         assert_eq!(s.refresh_interval_minutes, 30);
         assert_eq!(s.sidebar_hotkey, "Ctrl+B");
         assert!(s.window_left.is_none());
+    }
+
+    #[test]
+    fn legacy_hide_floaters_maps_to_optimize_page() {
+        let s: AppSettings = serde_json::from_str(r#"{"hide_floaters":false}"#).unwrap();
+        assert!(!s.optimize_page);
     }
 }
