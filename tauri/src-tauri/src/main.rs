@@ -290,6 +290,7 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
   var HIDE_ATTR = 'data-rw-hide-side';
   var WIDE_ATTR = 'data-rw-widen';
   var FIT_ATTR = 'data-rw-fit';
+  var GUTTER_ATTR = 'data-rw-gutter';
   var WRAP_ATTR = 'data-rw-wrap';
   function ensureStyle() {
     if (document.getElementById(STYLE_ID)) return;
@@ -305,6 +306,7 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       '[' + WIDE_ATTR + '="1"] img,[' + WIDE_ATTR + '="1"] video,[' + WIDE_ATTR + '="1"] iframe,[' + WIDE_ATTR + '="1"] table{max-width:100%!important;}' +
       '[' + WIDE_ATTR + '="1"] pre{max-width:100%!important;overflow-x:auto!important;}' +
       '[' + FIT_ATTR + '="1"]{max-width:100%!important;min-width:0!important;box-sizing:border-box!important;}' +
+      '[' + GUTTER_ATTR + '="1"]{max-width:calc(100% - 32px)!important;margin-left:auto!important;margin-right:auto!important;}' +
       '[' + WRAP_ATTR + '="1"]{display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:2!important;white-space:normal!important;overflow:hidden!important;text-overflow:clip!important;max-height:3.2em!important;word-break:break-word!important;overflow-wrap:break-word!important;}';
     root.appendChild(s);
   }
@@ -472,6 +474,15 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
   // 把正文所在列及其内部限宽容器标记为占满；侧栏隐藏后其原栏位归正文；
   // 阅读窗较窄时把仍超出视口的固定宽度外层容器限制到视口宽度，保证文本自动换行
   var wideRoots = [];
+  var fitGutterEl = null;
+  function setFitGutter(el) {
+    if (!el) return;
+    if (fitGutterEl && fitGutterEl !== el) {
+      try { fitGutterEl.removeAttribute(GUTTER_ATTR); } catch (e) {}
+    }
+    fitGutterEl = el;
+    if (el.getAttribute(GUTTER_ATTR) !== '1') el.setAttribute(GUTTER_ATTR, '1');
+  }
   function widen(mainCol, sidebars, vw) {
     for (var i = 0; i < sidebars.length; i++) {
       var s = sidebars[i];
@@ -497,15 +508,19 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       }
       var u = branch;
       var upGuard = 0;
+      var topFit = null;
       while (u && u !== document.body && u !== document.documentElement && upGuard++ < 30) {
         if (u.nodeType === 1) {
           var ur = u.getBoundingClientRect();
           if (ur.width > vw - 1 || ur.right > vw + 1) {
             if (u.getAttribute(FIT_ATTR) !== '1') u.setAttribute(FIT_ATTR, '1');
+            topFit = u;
           }
         }
         u = u.parentElement;
       }
+      // 只给最外层限宽容器保留左右留白，避免正文贴着窗口边缘
+      if (topFit) setFitGutter(topFit);
       if (wideRoots.indexOf(branch) < 0) wideRoots.push(branch);
     }
   }
