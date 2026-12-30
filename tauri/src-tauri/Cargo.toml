@@ -1,6 +1,6 @@
 [package]
 name = "readworld"
-version = "0.8.0"
+version = "0.8.1"
 edition = "2021"
 description = "Read World - RSS 阅读器（Tauri 版）"
 
