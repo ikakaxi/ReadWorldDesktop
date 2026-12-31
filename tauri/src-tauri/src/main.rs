@@ -432,7 +432,7 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       '[' + WIDE_ATTR + '="1"] p,[' + WIDE_ATTR + '="1"] li,[' + WIDE_ATTR + '="1"] blockquote,[' + WIDE_ATTR + '="1"] h1,[' + WIDE_ATTR + '="1"] h2,[' + WIDE_ATTR + '="1"] h3,[' + WIDE_ATTR + '="1"] h4,[' + WIDE_ATTR + '="1"] a,[' + WIDE_ATTR + '="1"] span{overflow-wrap:break-word!important;word-break:break-word!important;}' +
       '[' + WIDE_ATTR + '="1"] img,[' + WIDE_ATTR + '="1"] video,[' + WIDE_ATTR + '="1"] iframe,[' + WIDE_ATTR + '="1"] table{max-width:100%!important;}' +
       '[' + WIDE_ATTR + '="1"] pre{max-width:100%!important;overflow-x:auto!important;}' +
-      '[' + FIT_ATTR + '="1"]{max-width:100%!important;min-width:0!important;box-sizing:border-box!important;}' +
+      '[' + FIT_ATTR + '="1"]{width:auto!important;max-width:100%!important;min-width:0!important;box-sizing:border-box!important;}' +
       '[' + GUTTER_ATTR + '="1"]{max-width:calc(100% - 32px)!important;margin-left:auto!important;margin-right:auto!important;}' +
       '[' + WRAP_ATTR + '="1"]{display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:2!important;white-space:normal!important;overflow:hidden!important;text-overflow:clip!important;max-height:3.2em!important;word-break:break-word!important;overflow-wrap:break-word!important;}';
     root.appendChild(s);
@@ -454,7 +454,8 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       var guard = 0;
       while (n && n.nodeType === 1 && n !== document.body && guard++ < 30) {
         var key = ((n.id || '') + ' ' + (typeof n.className === 'string' ? n.className : '')).toLowerCase();
-        if (/sidebar|side-bar|recommend|related|popular|widget|hot-article|hot-list|(^|[^a-z])right([^a-z]|$)/.test(key)) return true;
+        // 排除侧栏/推荐以及页头页脚、评论、分享等站点框架文本，避免稀释正文段落占比
+        if (/sidebar|side-bar|recommend|related|popular|widget|hot-article|hot-list|(^|[^a-z])(right|footer|header|nav|navbar|menu|breadcrumb|copyright|comment|share|toolbar|banner)([^a-z]|$)/.test(key)) return true;
         n = n.parentElement;
       }
       return false;
@@ -495,7 +496,7 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
     if (maxScore === 0) return null;
     var bestEl = null, bestDepth = -1, bestArea = Infinity, bestScore = 0;
     scores.forEach(function(v, el) {
-      if (v < maxScore * 0.8) return;
+      if (v < maxScore * 0.6) return;
       if (el === document.body || el === document.documentElement) return;
       if (!visible(el)) return;
       var r = el.getBoundingClientRect();
@@ -506,6 +507,21 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
         bestEl = el; bestDepth = depth; bestArea = area; bestScore = v;
       }
     });
+    if (!bestEl) {
+      // 兜底：正文段落被站点其他文本稀释时，取非 body 的得分最高且最深节点
+      var fbScore = 0;
+      scores.forEach(function(v, el) {
+        if (el === document.body || el === document.documentElement) return;
+        if (v < fbScore || !visible(el)) return;
+        var r = el.getBoundingClientRect();
+        var depth = 0, x = el;
+        while (x) { depth++; x = x.parentElement; }
+        var area = r.width * r.height;
+        if (v > fbScore || depth > bestDepth || (depth === bestDepth && area < bestArea)) {
+          bestEl = el; bestDepth = depth; bestArea = area; bestScore = v; fbScore = v;
+        }
+      });
+    }
     if (!bestEl) return null;
     return { el: bestEl, textLen: bestScore };
   }
@@ -675,17 +691,19 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
   // 避免子元素把左右留白撑掉
   function fitOverflowBlocks(rootEl, vw) {
     if (!rootEl || !rootEl.querySelectorAll) return;
-    var els = rootEl.querySelectorAll('div,section,article,figure,video,img,iframe,table,pre');
-    for (var i = 0; i < els.length; i++) {
-      var el = els[i];
-      if (el.getAttribute(FIT_ATTR) === '1') continue;
-      if (el.closest && el.closest('[' + HIDE_ATTR + ']')) continue;
+    function check(el) {
+      if (!el || el.nodeType !== 1) return;
+      if (el.getAttribute(FIT_ATTR) === '1') return;
+      if (el.closest && el.closest('[' + HIDE_ATTR + ']')) return;
       var r;
-      try { r = el.getBoundingClientRect(); } catch (e) { continue; }
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (r.width < vw * 0.5) continue;
+      try { r = el.getBoundingClientRect(); } catch (e) { return; }
+      if (r.width <= 0 || r.height <= 0) return;
+      if (r.width < vw * 0.5) return;
       if (r.right > vw + 1 || r.width > vw + 1) el.setAttribute(FIT_ATTR, '1');
     }
+    check(rootEl);
+    var els = rootEl.querySelectorAll('div,section,article,figure,video,img,iframe,table,pre');
+    for (var i = 0; i < els.length; i++) check(els[i]);
   }
   // 长文本被强制单行（nowrap + 省略号）时，限制为最多两行，避免撑出横向滚动
   function wrapNowrap(rootEl) {
@@ -737,6 +755,9 @@ const HIDE_SIDEBARS_JS: &str = r##"(function(){
       if (sidebars.length) {
         widen(mainCol, sidebars);
         for (var i = 0; i < sidebars.length; i++) sidebars[i].setAttribute(HIDE_ATTR, '1');
+      } else if (!wideRoots.length) {
+        // 没有侧栏的页面（如政府网站）也需要限制固定宽度容器、自动换行并保留留白
+        wideRoots.push(mainCol);
       }
       if (wideRoots.length) refreshGutter(vw);
       for (var j = 0; j < wideRoots.length; j++) {
