@@ -670,6 +670,8 @@ html, body {
 .modal .m-check input[type=checkbox]:checked { background: var(--accent); }
 .modal .m-check input[type=checkbox]:checked::after { left: 18px; }
 #unread-total { white-space: nowrap; color: var(--text-secondary); margin-right: 4px; }
+.modal .m-group-line { display: flex; gap: 8px; align-items: center; }
+.modal .m-group-line select, .modal .m-group-line input { flex: 1; min-width: 0; width: auto; }
 .modal .m-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
 /* 订阅源勾选弹窗（OPML 导入 / 导出） */
 .modal .pick-head { display: flex; align-items: center; justify-content: space-between; margin: 2px 0 6px; }

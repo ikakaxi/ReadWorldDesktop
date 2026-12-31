@@ -1440,6 +1440,10 @@ function modal(html, cls) {
   }
   body.className = "modal" + (cls ? " " + cls : "");
   body.innerHTML = html;
+  // 关闭 WebView 的输入历史/自动填充建议浮层，避免弹窗输入框下弹出历史值列表
+  for (const el of body.querySelectorAll("input,textarea")) {
+    if (!el.hasAttribute("autocomplete")) el.setAttribute("autocomplete", "off");
+  }
   body.style.transform = "";
   overlay.classList.add("show");
   const first = body.querySelector("input,select");
@@ -1514,50 +1518,71 @@ function addFeedModal() {
   const defId = state.tree && state.tree.default_group_id != null ? state.tree.default_group_id : null;
   const opts = buildGroupOptions(groups0, defId);
   modal(`<h3>添加订阅</h3>
-    <div class="m-row"><label>订阅地址（RSS / Atom 链接或网页；支持批量，用逗号、分号、空格分隔多个地址）：</label><textarea id="m-url" rows="3"></textarea></div>
-    <div class="m-row"><label>自定义名称（可选，仅添加单个地址时生效：单源为订阅源名，多源为该地址的分组名）：</label><input type="text" id="m-name"/></div>
-    <div class="m-row"><label>分组：</label><select id="m-group">${opts}<option value="__new__">新建分组…</option></select></div>
+    <div class="m-row"><label>订阅地址（RSS / Atom 链接或网页；支持批量，用逗号、分号、空格分隔多个地址）：</label><textarea id="m-url" rows="3" autocomplete="off"></textarea></div>
+    <div class="m-row"><label>分组（可留空选择上面的已有分组，或输入新分组名自动新建）：</label>
+      <div class="m-group-line">
+        <select id="m-group">${opts}</select>
+        <input type="text" id="m-new-group" autocomplete="off" placeholder="或输入新分组名（会自动新建）"/>
+      </div>
+    </div>
+    <div class="pick-loading" id="add-feed-status" style="display:none">
+      <span class="pick-spinner" id="add-feed-spinner"></span>
+      <span id="add-feed-status-text"></span>
+    </div>
     <div class="m-actions"><button class="btn" id="m-cancel">取消</button><button class="btn primary" id="m-ok">添加</button></div>`);
   setTimeout(() => $("m-url").focus(), 30);
-  $("m-group").onchange = async () => {
-    if ($("m-group").value !== "__new__") return;
-    const sel = $("m-group");
-    // 先把选择复位（取消新建时不会停留在 __new__ 上），再弹输入框
-    const prev = state.tree && state.tree.default_group_id != null ? String(state.tree.default_group_id) : (groups0[0] ? String(groups0[0].id) : "");
-    sel.value = prev;
-    promptModal("新建分组", "", async (v) => {
-      try {
-        const g = await invoke("add_group", { name: v });
-        await loadTree();
-        // 重建下拉并选中新分组
-        const groups = state.tree.groups;
-        sel.innerHTML = `${buildGroupOptions(groups, g.id)}<option value="__new__">新建分组…</option>`;
-        sel.value = String(g.id);
-      } catch (e) {
-        setStatus("新建分组失败：" + e);
-      }
-    });
+  const parseUrls = () => [...new Set(
+    $("m-url").value.split(/[，,；; \u3000\t\r\n]+/).map((s) => s.trim()).filter(Boolean)
+  )];
+  const refreshAddGroupUI = () => {
+    const groupSel = $("m-group");
+    const newGroupInput = $("m-new-group");
+    if (!groupSel || !newGroupInput) return;
+    const hasNewGroup = !!newGroupInput.value.trim();
+    groupSel.disabled = hasNewGroup;
+    groupSel.title = hasNewGroup ? "已填写新分组名，将使用新分组" : "";
   };
+  const showAddStatus = (text, loading) => {
+    const box = $("add-feed-status");
+    if (!box) return;
+    $("add-feed-status-text").textContent = text || "";
+    $("add-feed-spinner").style.display = loading ? "" : "none";
+    box.style.display = text ? "flex" : "none";
+  };
+  const setAddBusy = (busy) => {
+    for (const id of ["m-url", "m-new-group", "m-group", "m-ok", "m-cancel"]) {
+      const el = $(id);
+      if (el) el.disabled = busy;
+    }
+    _modalLocked = busy;
+  };
+  const onAddInput = () => {
+    if ($("add-feed-status").style.display !== "none") showAddStatus("", false);
+    refreshAddGroupUI();
+  };
+  $("m-url").addEventListener("input", onAddInput);
+  $("m-new-group").addEventListener("input", onAddInput);
+  refreshAddGroupUI();
   $("m-cancel").onclick = closeModal;
   $("m-ok").onclick = async () => {
     // 批量添加：按中英文逗号/分号/空格（含全角空格、换行、Tab）分隔
-    const urls = [...new Set(
-      $("m-url").value.split(/[，,；; \u3000\t\r\n]+/).map((s) => s.trim()).filter(Boolean)
-    )];
+    const urls = parseUrls();
     if (urls.length === 0) {
-      setStatus("请输入订阅地址。");
+      showAddStatus("请输入订阅地址。", false);
+      $("m-url").focus();
       return;
     }
     const groupVal = $("m-group").value;
-    // 下拉里只剩真实分组与 __new__；异常兜底走 null（无分组订阅源归入默认分组展示）
-    const groupId = groupVal === "" || groupVal === "__new__" ? null : Number(groupVal);
-    const customName = urls.length === 1 ? ($("m-name").value.trim() || null) : null;
-    $("m-ok").disabled = true;
-    // 第一步：并发发现每个地址下的订阅源候选，不直接入库
-    setStatus(`正在发现订阅源（共 ${urls.length} 个地址）…`);
+    // 下拉只列真实分组；异常兜底走 null（无分组订阅源归入默认分组展示）
+    const selectedGroupId = groupVal === "" ? null : Number(groupVal);
+    // 新分组名：单地址和批量都生效，自动新建/复用同名分组；留空则使用下拉选中的已有分组
+    const customGroupName = $("m-new-group").value.trim() || null;
+    // 第一步：并发发现每个地址下的订阅源候选，不直接入库；进度显示在当前弹窗内
+    setAddBusy(true);
+    showAddStatus(`正在发现订阅源（共 ${urls.length} 个地址）…`, true);
     const results = await Promise.all(urls.map(async (url) => {
       try {
-        const res = await invoke("discover_feeds", { url, groupId });
+        const res = await invoke("discover_feeds", { url, groupId: selectedGroupId });
         return { url, res };
       } catch (e) {
         return { url, error: String(e) };
@@ -1575,12 +1600,14 @@ function addFeedModal() {
       }
     }
     if (!discovered.length) {
+      setAddBusy(false);
       closeModal();
       setStatus("添加失败");
       infoModal("添加订阅", discoverErrors.length ? discoverErrors.join("\n") : "未发现可用的订阅源。");
       return;
     }
     // 第二步：勾选弹窗；多源地址像分组一样可展开/收起，单源直接作为同级条目
+    setAddBusy(false);
     const picked = await pickDiscoveredFeedsModal(discovered);
     if (!picked) {
       setStatus("已取消添加");
@@ -1596,11 +1623,23 @@ function addFeedModal() {
       contexts.push({
         url: d.url,
         siteName: d.site_name || "",
-        asGroup: d.feeds.length > 1,
+        // 指定了新分组名时，所有子源都归入该分组，不再按站点单独建分组
+        asGroup: !customGroupName && d.feeds.length > 1,
         feeds: chosen,
       });
     }
-    let added = 0, skipped = 0;
+    let groupId = selectedGroupId;
+    if (customGroupName) {
+      try {
+        const g = await invoke("add_group", { name: customGroupName });
+        groupId = g.id;
+      } catch (e) {
+        _modalLocked = false;
+        infoModal("添加订阅", "创建分组失败：" + e);
+        return;
+      }
+    }
+    let added = 0, moved = 0, skipped = 0;
     let failedTitles = [];
     let failedContexts = [];
     const setLoading = (text) => {
@@ -1610,8 +1649,9 @@ function addFeedModal() {
     };
     // 第三步：只添加勾选的子源；弹框保持打开并显示加载提示，完成后关闭
     try {
-      const res = await runAddSelected(contexts, groupId, customName, setLoading);
+      const res = await runAddSelected(contexts, groupId, setLoading);
       added = res.added;
+      moved = res.moved;
       skipped = res.skipped;
       failedTitles = res.failedTitles;
       failedContexts = res.failedContexts;
@@ -1621,22 +1661,22 @@ function addFeedModal() {
     }
     await loadTree();
     await loadArticles();
-    if (added === 0 && skipped > 0 && failedTitles.length === 0 && failedContexts.length === 0 && discoverErrors.length === 0) {
+    if (added === 0 && moved === 0 && skipped > 0 && failedTitles.length === 0 && failedContexts.length === 0 && discoverErrors.length === 0) {
       setStatus("所选订阅源均已存在");
       infoModal("添加订阅", "所选订阅源均已存在。");
       return;
     }
     const failedCount = failedTitles.length + discoverErrors.length;
-    setStatus(`添加完成：新增 ${added} 个订阅源${skipped ? `，跳过 ${skipped} 个已存在` : ""}${failedCount ? `，失败 ${failedCount} 个` : ""}`);
+    setStatus(`添加完成：新增 ${added} 个订阅源${moved ? `，移动 ${moved} 个已有订阅源` : ""}${skipped ? `，跳过 ${skipped} 个已存在` : ""}${failedCount ? `，失败 ${failedCount} 个` : ""}`);
     if (failedContexts.length || discoverErrors.length) {
-      showAddFailedModal({ failedTitles, failedContexts, discoverErrors, groupId, customName });
+      showAddFailedModal({ failedTitles, failedContexts, discoverErrors, groupId });
     }
   };
 }
 
 // 逐批调用 add_selected_feeds，返回汇总结果与可重试的失败上下文
-async function runAddSelected(contexts, groupId, customName, setProgress) {
-  let added = 0, skipped = 0;
+async function runAddSelected(contexts, groupId, setProgress) {
+  let added = 0, moved = 0, skipped = 0;
   const failedContexts = [];
   const failedTitles = [];
   for (let i = 0; i < contexts.length; i++) {
@@ -1646,12 +1686,13 @@ async function runAddSelected(contexts, groupId, customName, setProgress) {
       const res = await invoke("add_selected_feeds", {
         url: c.url,
         groupId,
-        customName,
+        customName: null,
         siteName: c.siteName || null,
         asGroup: c.asGroup,
         feeds: c.feeds,
       });
       added += Number(res.added) || 0;
+      moved += Number(res.moved) || 0;
       skipped += Number(res.skipped) || 0;
       const fl = res.failed || [];
       if (fl.length) {
@@ -1672,11 +1713,11 @@ async function runAddSelected(contexts, groupId, customName, setProgress) {
       }
     }
   }
-  return { added, skipped, failedContexts, failedTitles };
+  return { added, moved, skipped, failedContexts, failedTitles };
 }
 
 // 添加失败弹窗：显示失败明细并提供「重试」按钮（只重试失败的订阅源）
-function showAddFailedModal({ failedTitles, failedContexts, discoverErrors, groupId, customName }) {
+function showAddFailedModal({ failedTitles, failedContexts, discoverErrors, groupId }) {
   const lines = [];
   if (failedTitles.length) lines.push("以下订阅源添加失败：\n" + failedTitles.join("\n"));
   if (discoverErrors.length) lines.push("以下地址发现失败：\n" + discoverErrors.join("\n"));
@@ -1707,7 +1748,7 @@ function showAddFailedModal({ failedTitles, failedContexts, discoverErrors, grou
     };
     let res = null;
     try {
-      res = await runAddSelected(failedContexts, groupId, customName, setText);
+      res = await runAddSelected(failedContexts, groupId, setText);
     } finally {
       _modalLocked = false;
     }
@@ -1715,18 +1756,17 @@ function showAddFailedModal({ failedTitles, failedContexts, discoverErrors, grou
     await loadArticles();
     if (res.failedContexts.length || discoverErrors.length) {
       const remain = res.failedTitles.length + discoverErrors.length;
-      setStatus(`重试完成：新增 ${res.added} 个订阅源${res.skipped ? `，跳过 ${res.skipped} 个` : ""}，仍失败 ${remain} 个`);
+      setStatus(`重试完成：新增 ${res.added} 个订阅源${res.moved ? `，移动 ${res.moved} 个已有订阅源` : ""}${res.skipped ? `，跳过 ${res.skipped} 个` : ""}，仍失败 ${remain} 个`);
       showAddFailedModal({
         failedTitles: res.failedTitles,
         failedContexts: res.failedContexts,
         discoverErrors,
         groupId,
-        customName,
       });
     } else {
       closeModal();
-      setStatus(`重试完成：新增 ${res.added} 个订阅源${res.skipped ? `，跳过 ${res.skipped} 个已存在` : ""}`);
-      if (res.added === 0 && res.skipped > 0) {
+      setStatus(`重试完成：新增 ${res.added} 个订阅源${res.moved ? `，移动 ${res.moved} 个已有订阅源` : ""}${res.skipped ? `，跳过 ${res.skipped} 个已存在` : ""}`);
+      if (res.added === 0 && res.moved === 0 && res.skipped > 0) {
         infoModal("添加订阅", "所选订阅源均已存在。");
       }
     }

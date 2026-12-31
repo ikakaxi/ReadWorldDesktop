@@ -909,6 +909,30 @@ impl Db {
         .map_err(|e| e.to_string())
     }
 
+    pub fn get_feed_by_url(&self, url: &str) -> Result<Option<Feed>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, group_id, title, url, site_url, description, last_updated, notify, use_proxy FROM feeds WHERE url=?1 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        stmt.query_row(params![url], |r| {
+            Ok(Feed {
+                id: r.get(0)?,
+                group_id: r.get(1)?,
+                title: r.get(2)?,
+                url: r.get(3)?,
+                site_url: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                description: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                last_updated: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                notify: r.get::<_, i64>(7)? != 0,
+                use_proxy: r.get::<_, i64>(8)? != 0,
+            })
+        })
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
     // ---------- articles ----------
 
     /// 查询文章列表（不返回正文/提取正文，避免大字段随列表反复传输）。

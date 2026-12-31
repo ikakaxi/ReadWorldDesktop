@@ -268,6 +268,7 @@ pub struct FailedFeed {
 #[derive(Serialize, Clone)]
 pub struct AddFeedsResult {
     pub added: i64,
+    pub moved: i64,
     pub skipped: i64,
     pub failed: Vec<FailedFeed>,
 }
@@ -379,9 +380,12 @@ pub async fn add_selected_feeds(
         }
     }
     let mut pending: Vec<(net::ParsedFeedData, String, String, String)> = Vec::new();
+    // 已存在订阅源：不重复抓取入库，但记录原分组，指定目标分组时移动到目标分组
+    let mut existing: Vec<(i64, Option<i64>)> = Vec::new();
     let mut skipped = 0i64;
     let mut failed: Vec<FailedFeed> = Vec::new();
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_feed_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (item, r) in ordered.into_iter().flatten() {
         let display = if item.title.trim().is_empty() {
             item.url.clone()
@@ -399,10 +403,12 @@ pub async fn add_selected_feeds(
                 } else {
                     item.site_url.clone()
                 };
-                if state.db.feed_url_exists(&feed_url)?
-                    || pending.iter().any(|p| p.1 == feed_url)
-                {
+                if !seen_feed_urls.insert(feed_url.clone()) {
                     skipped += 1;
+                    continue;
+                }
+                if let Some(found) = state.db.get_feed_by_url(&feed_url)? {
+                    existing.push((found.id, found.group_id));
                     continue;
                 }
                 pending.push((parsed, feed_url, site_url, display));
@@ -414,10 +420,11 @@ pub async fn add_selected_feeds(
             }),
         }
     }
-    if pending.is_empty() {
+    if pending.is_empty() && existing.is_empty() {
         // 即使全部失败/全部已存在也返回结构化结果，前端提示格式与首次添加保持一致
         return Ok(AddFeedsResult {
             added: 0,
+            moved: 0,
             skipped,
             failed,
         });
@@ -440,7 +447,9 @@ pub async fn add_selected_feeds(
             .collect::<Vec<_>>()
     };
     let mut added = 0i64;
-    if as_group {
+    let mut moved = 0i64;
+    // 确定本次添加/移动的目标分组：多子源站点分组按名称查找或新建；普通添加用所选分组
+    let target_gid: Option<i64> = if as_group {
         let group_name = if !custom.trim().is_empty() {
             custom.trim().to_string()
         } else if let Some(sn) = site_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -452,13 +461,31 @@ pub async fn add_selected_feeds(
                 .unwrap_or_else(|| url.clone())
         };
         let groups = state.db.get_groups()?;
-        let gid = match groups
+        match groups
             .iter()
             .find(|g| g.name.eq_ignore_ascii_case(&group_name))
         {
-            Some(g) => g.id,
-            None => state.db.add_group(&group_name)?,
-        };
+            Some(g) => Some(g.id),
+            None => Some(state.db.add_group(&group_name)?),
+        }
+    } else {
+        group_id
+    };
+    // 已存在订阅源：目标分组不同时移动到目标分组；同组则跳过
+    if let Some(gid) = target_gid {
+        for (fid, old_group) in existing {
+            if old_group != Some(gid) {
+                state.db.move_feed(fid, Some(gid))?;
+                moved += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+    } else {
+        skipped += existing.len() as i64;
+    }
+    if as_group {
+        let gid = target_gid.ok_or_else(|| "目标分组不存在".to_string())?;
         for (parsed, feed_url, site_url, title) in pending {
             let title = if !parsed.title.trim().is_empty() {
                 parsed.title.clone()
@@ -495,7 +522,7 @@ pub async fn add_selected_feeds(
             };
             let feed = db::Feed {
                 id: 0,
-                group_id,
+                group_id: target_gid,
                 title,
                 url: feed_url,
                 site_url,
@@ -512,6 +539,7 @@ pub async fn add_selected_feeds(
     crate::sync::trigger(app);
     Ok(AddFeedsResult {
         added,
+        moved,
         skipped,
         failed,
     })
